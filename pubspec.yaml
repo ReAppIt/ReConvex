@@ -10,5 +10,5 @@ workspace:
   - packages/re_convex_generator
 
 dev_dependencies:
-  # build 4.1.0 breaks build_runner 2.16.1, the newest analyzer 13 allows.
-  build: ">=4.0.0 <4.1.0"
+  # 4.1.0 is retracted; build_runner 2.16.2 and re_convex_generator need build 4.
+  build: ">=4.0.11 <5.0.0"
