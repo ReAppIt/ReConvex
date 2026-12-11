@@ -13,26 +13,33 @@ class RemoteQuerySet {
   /// Creates an empty set; `queryPath` names a query for its log lines.
   RemoteQuerySet(this._queryPath, this._logger);
 
-  StateVersion _version = StateVersion(
-    querySet: 0,
-    ts: Long.fromNumber(0),
-    identity: 0,
-  );
+  QuerySetVersion _querySet = 0;
+  Long _ts = Long.fromNumber(0);
+  IdentityVersion _identity = 0;
   final Map<QueryId, FunctionResult> _remoteQuerySet = {};
   final String? Function(QueryId queryId) _queryPath;
   final ConvexLogger _logger;
 
   /// Applies [transition]; throws when it doesn't start at the current
   /// version.
-  void transition(Transition transition) {
+  ///
+  /// When [valuesDecoded] is true, modification values are already Convex
+  /// values; otherwise [ownedJson] converts freshly parsed JSON in place.
+  void transition(
+    Transition transition, {
+    bool ownedJson = false,
+    bool valuesDecoded = false,
+    Long? endTs,
+  }) {
     final start = transition.startVersion;
-    if (_version.querySet != start.querySet ||
-        _version.ts.notEquals(start.ts) ||
-        _version.identity != start.identity) {
+    final startTs = start.ts;
+    if (_querySet != start.querySet ||
+        _ts.notEquals(startTs) ||
+        _identity != start.identity) {
       throw StateError(
-        'Invalid start version: ${start.ts}:${start.querySet}:'
-        '${start.identity}, transitioning from ${_version.ts}:'
-        '${_version.querySet}:${_version.identity}',
+        'Invalid start version: $startTs:${start.querySet}:'
+        '${start.identity}, transitioning from $_ts:'
+        '$_querySet:$_identity',
       );
     }
     for (final modification in transition.modifications) {
@@ -53,7 +60,11 @@ class RemoteQuerySet {
               }
             }
           }
-          final value = jsonToConvex(modification.value);
+          final value = valuesDecoded
+              ? modification.value
+              : (ownedJson
+                    ? jsonToConvexOwned(modification.value)
+                    : jsonToConvex(modification.value));
           _remoteQuerySet[modification.queryId] = FunctionSuccess(
             value: value,
             logLines: logLines,
@@ -77,7 +88,13 @@ class RemoteQuerySet {
           _remoteQuerySet[modification.queryId] = FunctionFailure(
             errorMessage: modification.errorMessage,
             errorData: modification.hasErrorData
-                ? (value: jsonToConvex(modification.errorData))
+                ? (
+                    value: valuesDecoded
+                        ? modification.errorData
+                        : (ownedJson
+                              ? jsonToConvexOwned(modification.errorData)
+                              : jsonToConvex(modification.errorData)),
+                  )
                 : null,
             logLines: logLines,
           );
@@ -87,12 +104,15 @@ class RemoteQuerySet {
           throw StateError('Invalid modification ${modification.type}');
       }
     }
-    _version = transition.endVersion;
+    final end = transition.endVersion;
+    _querySet = end.querySet;
+    _ts = endTs ?? end.ts;
+    _identity = end.identity;
   }
 
   /// The results by query id.
   Map<QueryId, FunctionResult> remoteQueryResults() => _remoteQuerySet;
 
   /// The server timestamp of the current version.
-  Long timestamp() => _version.ts;
+  Long timestamp() => _ts;
 }

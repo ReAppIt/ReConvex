@@ -1,6 +1,5 @@
 // Ported from convex/src/react/client.ts (Apache-2.0); modified for Dart.
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
@@ -15,7 +14,6 @@ import 'package:re_convex/src/browser/sync/protocol.dart' show QueryJournal;
 import 'package:re_convex/src/browser/sync/udf_path_utils.dart';
 import 'package:re_convex/src/common/index.dart';
 import 'package:re_convex/src/flutter/convex_auth_state.dart';
-import 'package:re_convex/src/flutter/use_queries.dart';
 import 'package:re_convex/src/flutter/use_subscription.dart';
 import 'package:re_convex/src/server/api.dart';
 import 'package:re_convex/src/server/authentication.dart';
@@ -385,22 +383,22 @@ class ConvexReactClient implements IConvexReactClient {
 
   void _handleTransition(ExtendedTransition transition) {
     if (_listeners.isEmpty) return;
-    _transition([
-      for (final query in transition.queries) query.token,
-      for (final query in transition.paginatedQueries) query.token,
-    ]);
+    for (final query in transition.queries) {
+      _notifyToken(query.token);
+    }
+    for (final query in transition.paginatedQueries) {
+      _notifyToken(query.token);
+    }
   }
 
-  void _transition(List<QueryToken> updatedQueries) {
-    for (final queryToken in updatedQueries) {
-      final callbacks = _listeners[queryToken];
-      if (callbacks == null || callbacks.isEmpty) continue;
-      if (callbacks.length == 1) {
-        callbacks.first();
-      } else {
-        for (final callback in callbacks.toList()) {
-          callback();
-        }
+  void _notifyToken(QueryToken queryToken) {
+    final callbacks = _listeners[queryToken];
+    if (callbacks == null || callbacks.isEmpty) return;
+    if (callbacks.length == 1) {
+      callbacks.first();
+    } else {
+      for (final callback in callbacks.toList()) {
+        callback();
       }
     }
   }
@@ -475,7 +473,7 @@ final class _Watch<A, R> implements Watch<R> {
 
   @override
   List<String>? localQueryLogs() =>
-      _client._cachedSync?.localQueryLogs(_name, _args);
+      _client._cachedSync?.localQueryLogsByToken(_token);
 
   @override
   QueryJournal journal() => _client._cachedSync?.queryJournal(_name, _args);
@@ -522,10 +520,18 @@ final class _PaginatedWatch<Item> implements PaginatedWatch<Item> {
     if (result == null) {
       return null;
     }
+    final results = result.results;
+    if (results is List<Item>) {
+      return PaginatedQueryResult<Item>(
+        results: results,
+        status: result.status,
+        loadMore: result.loadMore,
+      );
+    }
     return PaginatedQueryResult<Item>(
       results: List<Item>.generate(
-        result.results.length,
-        (i) => result.results[i] as Item,
+        results.length,
+        (i) => results[i] as Item,
         growable: true,
       ),
       status: result.status,
@@ -567,21 +573,182 @@ ConvexReactClient useConvex() {
   return convex;
 }
 
-// Memoizes the request so equal arguments don't resubscribe.
-Map<String, QueryRequest> _useQueryRequest<A, R>(
+final class _QuerySnapshot<R> {
+  const _QuerySnapshot.loading()
+    : result = null,
+      error = null,
+      hasError = false;
+
+  const _QuerySnapshot.data(this.result) : error = null, hasError = false;
+
+  const _QuerySnapshot.error(this.error) : result = null, hasError = true;
+
+  final ({R value})? result;
+  final Object? error;
+  final bool hasError;
+
+  bool sameAs(_QuerySnapshot<R> other) {
+    if (hasError != other.hasError) return false;
+    if (hasError) return identical(error, other.error);
+    final a = result;
+    final b = other.result;
+    if (a == null || b == null) return a == null && b == null;
+    return identical(a.value, b.value);
+  }
+}
+
+class _QueryHook<A, R> extends Hook<_QuerySnapshot<R>> {
+  const _QueryHook(this.convex, this.query, this.args, {required this.skip});
+
+  final ConvexReactClient convex;
+  final FunctionReference<QueryType, A, R> query;
+  final A? args;
+  final bool skip;
+
+  @override
+  _QueryHookState<A, R> createState() => _QueryHookState<A, R>();
+}
+
+class _QueryHookState<A, R>
+    extends HookState<_QuerySnapshot<R>, _QueryHook<A, R>> {
+  late ConvexReactClient _client;
+  late String _queryName;
+  late String _argsKey;
+  Map<String, Value> _lastArgs = const {};
+  late bool _skip;
+  _Watch<A, R>? _watch;
+  void Function()? _unsubscribe;
+  _QuerySnapshot<R> _snapshot = _QuerySnapshot<R>.loading();
+  bool _disposed = false;
+
+  @override
+  void initHook() {
+    super.initHook();
+    final queryName = getFunctionName(hook.query);
+    _client = hook.convex;
+    _queryName = queryName;
+    _skip = hook.skip;
+    if (hook.skip) {
+      _argsKey = '';
+      _lastArgs = const {};
+      _snapshot = _QuerySnapshot<R>.loading();
+      return;
+    }
+    final argsObject = parseArgs(hook.args);
+    _argsKey = convexToJsonString(argsObject);
+    _lastArgs = argsObject;
+    _subscribe(argsObject);
+  }
+
+  @override
+  void didUpdateHook(_QueryHook<A, R> oldHook) {
+    super.didUpdateHook(oldHook);
+    final queryName = getFunctionName(hook.query);
+    if (hook.skip) {
+      if (!_skip) {
+        _unsubscribe?.call();
+        _unsubscribe = null;
+        _watch = null;
+        _skip = true;
+        _argsKey = '';
+        _lastArgs = const {};
+        _snapshot = _QuerySnapshot<R>.loading();
+      }
+      _client = hook.convex;
+      _queryName = queryName;
+      return;
+    }
+    final argsObject = parseArgs(hook.args);
+    final sameClient = identical(hook.convex, _client);
+    if (!_skip &&
+        sameClient &&
+        queryName == _queryName &&
+        convexArgsFreshEqual(_lastArgs, argsObject)) {
+      _lastArgs = argsObject;
+      return;
+    }
+    final argsKey = convexToJsonString(argsObject);
+    if (!_skip &&
+        sameClient &&
+        queryName == _queryName &&
+        argsKey == _argsKey) {
+      _lastArgs = argsObject;
+      return;
+    }
+    // Carry the journal when switching clients for the same query.
+    final journal =
+        !sameClient && !_skip && queryName == _queryName && argsKey == _argsKey
+        ? _watch?.journal()
+        : null;
+    final oldUnsubscribe = _unsubscribe;
+    _client = hook.convex;
+    _queryName = queryName;
+    _argsKey = argsKey;
+    _lastArgs = argsObject;
+    _skip = false;
+    // Subscribe before unsubscribing so shared queries stay deduped.
+    _subscribe(argsObject, journal: journal);
+    oldUnsubscribe?.call();
+  }
+
+  void _subscribe(Map<String, Value> argsObject, {QueryJournal journal}) {
+    final watch = _Watch<A, R>(
+      _client,
+      hook.query,
+      argsObject,
+      journal: journal,
+      componentPath: null,
+    );
+    _watch = watch;
+    _unsubscribe = watch.onUpdate(() {
+      if (_disposed || !identical(_watch, watch)) return;
+      final next = _readSnapshot(watch);
+      if (_snapshot.sameAs(next)) return;
+      setState(() => _snapshot = next);
+    });
+    _snapshot = _readSnapshot(watch);
+  }
+
+  _QuerySnapshot<R> _readSnapshot(_Watch<A, R> watch) {
+    try {
+      final value = watch.localQueryResult();
+      return value == null
+          ? _QuerySnapshot<R>.loading()
+          : _QuerySnapshot<R>.data(value);
+    } on Object catch (e) {
+      return _QuerySnapshot<R>.error(e);
+    }
+  }
+
+  @override
+  _QuerySnapshot<R> build(BuildContext context) => _snapshot;
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _unsubscribe?.call();
+    _unsubscribe = null;
+    _watch = null;
+    super.dispose();
+  }
+
+  @override
+  String get debugLabel => 'useQuery';
+}
+
+_QuerySnapshot<R> _useQuerySnapshot<A, R>(
   FunctionReference<QueryType, A, R> query,
   A? args, {
   required bool skip,
 }) {
-  final argsObject = skip ? const <String, Value>{} : parseArgs(args);
-  final queryName = getFunctionName(query);
-  final argsKey = skip ? '' : jsonEncode(convexToJson(argsObject));
-  return useMemoized(
-    () => skip
-        ? const <String, QueryRequest>{}
-        : {'query': QueryRequest(query: query, args: argsObject)},
-    [argsKey, queryName, skip],
-  );
+  final convex = useConvexOrNull();
+  if (convex == null) {
+    throw StateError(
+      'Could not find Convex client! `useQuery` must be used in the widget '
+      'tree under `ConvexProvider`. Did you forget it?',
+    );
+  }
+  return use(_QueryHook<A, R>(convex, query, args, skip: skip));
 }
 
 /// Subscribes to [query] and returns its result in a record (`null` can be a
@@ -591,16 +758,12 @@ Map<String, QueryRequest> _useQueryRequest<A, R>(
   A? args, {
   bool skip = false,
 }) {
-  final results = useQueries(_useQueryRequest(query, args, skip: skip));
-  final result = results['query'];
-  if (result is ({Object? value})) {
-    return (value: result.value as R);
+  final snapshot = _useQuerySnapshot(query, args, skip: skip);
+  if (snapshot.hasError) {
+    // ignore: only_throw_errors, rethrows the query's own error.
+    throw snapshot.error!;
   }
-  if (result == null) {
-    return null;
-  }
-  // ignore: only_throw_errors, rethrows the query's own error.
-  throw result;
+  return snapshot.result;
 }
 
 /// The state of a query, as [useQuery_experimental] returns it.
@@ -653,19 +816,19 @@ UseQueryResult<R> useQuery_experimental<A, R>({
   bool skip = false,
   bool throwOnError = false,
 }) {
-  final results = useQueries(_useQueryRequest(query, args, skip: skip));
-  final result = results['query'];
-  if (result is ({Object? value})) {
-    return UseQuerySuccess(result.value as R);
+  final snapshot = _useQuerySnapshot(query, args, skip: skip);
+  if (snapshot.hasError) {
+    if (throwOnError) {
+      // ignore: only_throw_errors, rethrows the query's own error.
+      throw snapshot.error!;
+    }
+    return UseQueryError<R>(snapshot.error!);
   }
+  final result = snapshot.result;
   if (result == null) {
     return UseQueryPending<R>();
   }
-  if (throwOnError) {
-    // ignore: only_throw_errors, rethrows the query's own error.
-    throw result;
-  }
-  return UseQueryError<R>(result);
+  return UseQuerySuccess(result.value);
 }
 
 /// A [ReactMutation] for [mutation] on the nearest [ConvexProvider]'s

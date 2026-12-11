@@ -5,6 +5,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:re_convex/re_convex.dart';
 import 'package:re_convex/src/browser/sync/protocol.dart'
     show JsonMap, longToU64;
+import 'package:re_convex/src/values/value.dart'
+    show bigIntToBase64, commitTsPlaceholder;
 import 'package:re_convex/src/vendor/long.dart';
 
 import '../support/fakes.dart';
@@ -806,6 +808,277 @@ void main() {
         }
       },
     );
+
+    test('large (>64KB) transitions decode on worker isolate with strict FIFO '
+        'ordering, chunk assembly, and clean close', () async {
+      final server = await LoopbackConvexServer.start();
+      final transitionVersions = <int>[];
+      final client = BaseConvexClient(
+        server.address,
+        (_) {},
+        BaseConvexClientOptions(logger: instantiateNoopLogger()),
+      );
+      client.addOnTransitionHandler(
+        (t) => transitionVersions.add(t.timestamp.bits),
+      );
+      try {
+        final subLarge = client.subscribe('bulk:list', noArgs);
+        final subSmall = client.subscribe('meta:status', noArgs);
+
+        await server.receiveWhere((m) => m['type'] == 'Connect');
+        final initQs = await server.receiveWhere(
+          (m) => m['type'] == 'ModifyQuerySet',
+        );
+        final initMods = (initQs['modifications']! as List).cast<JsonMap>();
+        final qLarge = initMods[0]['queryId']! as int;
+        final qSmall = initMods[1]['queryId']! as int;
+        final qsVersion = initQs['newVersion']! as int;
+
+        // Build a >64KB transition containing all Convex wire types.
+        final largeDocs = [
+          for (var i = 0; i < 350; i++)
+            {
+              '_id': 'doc_$i',
+              'idx': i,
+              'big': {r'$integer': bigIntToBase64(1000000000000 + i)},
+              'bytes': {r'$bytes': 'AQID'},
+              'body': 'payload-$i-${'x' * 120}',
+              if (i == 0) 'nan': {r'$float': 'AAAAAAAA+H8='},
+              if (i == 0) 'negZero': {r'$float': 'AAAAAAAAAIA='},
+              if (i == 0) 'ts': {r'$commitTs': null},
+            },
+        ];
+        final largeTransition = transition(
+          startVersion: stateVersion(ts: 0),
+          endVersion: stateVersion(querySet: qsVersion, ts: 10),
+          modifications: [_queryUpdated(qLarge, largeDocs)],
+        ).json;
+        expect(jsonEncode(largeTransition).length, greaterThan(64 * 1024));
+
+        // Immediately follow with a small transition depending on ts=10 -> ts=20.
+        // Out-of-order delivery would throw Invalid start version.
+        final smallAfterLarge = transition(
+          startVersion: stateVersion(querySet: qsVersion, ts: 10),
+          endVersion: stateVersion(querySet: qsVersion, ts: 20),
+          modifications: [_queryUpdated(qSmall, 'after-large')],
+        ).json;
+
+        server
+          ..send(largeTransition)
+          ..send(smallAfterLarge);
+
+        await _waitFor(
+          () => client.localQueryResultByToken(subSmall.queryToken) != null,
+        );
+        expect(transitionVersions, [10, 20]);
+        expect(
+          client.localQueryResultByToken(subSmall.queryToken)?.value,
+          'after-large',
+        );
+        final decodedDocs =
+            client.localQueryResultByToken(subLarge.queryToken)!.value!
+                as List<Object?>;
+        expect(decodedDocs, hasLength(350));
+        final firstDoc = decodedDocs.first! as Map<String, Object?>;
+        expect(firstDoc['idx'], isA<double>());
+        expect(firstDoc['big'], 1000000000000);
+        expect(firstDoc['bytes'], Uint8List.fromList([1, 2, 3]));
+        expect(firstDoc['nan'], isNaN);
+        expect((firstDoc['negZero']! as double).isNegative, isTrue);
+        expect(identical(firstDoc['ts'], commitTsPlaceholder), isTrue);
+
+        // Now send a >64KB chunked transition (each chunk <64KB, assembled >64KB)
+        // immediately followed by another small transition.
+        final chunkedTransition = transition(
+          startVersion: stateVersion(querySet: qsVersion, ts: 20),
+          endVersion: stateVersion(querySet: qsVersion, ts: 30),
+          modifications: [_queryUpdated(qLarge, largeDocs)],
+        ).json;
+        final chunkedText = jsonEncode(chunkedTransition);
+        final mid = chunkedText.length ~/ 2;
+        final afterChunked = transition(
+          startVersion: stateVersion(querySet: qsVersion, ts: 30),
+          endVersion: stateVersion(querySet: qsVersion, ts: 40),
+          modifications: [_queryUpdated(qSmall, 'after-chunked')],
+        ).json;
+
+        server
+          ..send({
+            'type': 'TransitionChunk',
+            'chunk': chunkedText.substring(0, mid),
+            'partNumber': 0,
+            'totalParts': 2,
+            'transitionId': 'big-chunk',
+          })
+          ..send({
+            'type': 'TransitionChunk',
+            'chunk': chunkedText.substring(mid),
+            'partNumber': 1,
+            'totalParts': 2,
+            'transitionId': 'big-chunk',
+          })
+          ..send(afterChunked);
+
+        await _waitFor(
+          () =>
+              client.localQueryResultByToken(subSmall.queryToken)?.value ==
+              'after-chunked',
+        );
+        expect(transitionVersions, [10, 20, 30, 40]);
+
+        // Send another >64KB transition and immediately close the client.
+        server.send(
+          transition(
+            startVersion: stateVersion(querySet: qsVersion, ts: 40),
+            endVersion: stateVersion(querySet: qsVersion, ts: 50),
+            modifications: [_queryUpdated(qLarge, largeDocs)],
+          ).json,
+        );
+        await client.close();
+
+        subLarge.unsubscribe();
+        subSmall.unsubscribe();
+      } finally {
+        await client.close();
+        await server.close();
+      }
+    });
+
+    test('incremental O(K) transitions stay consistent across steady updates, '
+        'unsubscribes, optimistic updates, failures, and reconnects', () async {
+      final server = await LoopbackConvexServer.start();
+      final notified = <List<QueryToken>>[];
+      final client = BaseConvexClient(
+        server.address,
+        notified.add,
+        BaseConvexClientOptions(logger: instantiateNoopLogger()),
+      );
+      try {
+        final subs = [
+          for (var i = 0; i < 15; i++)
+            client.subscribe('items:get', {'i': i.toDouble()}),
+        ];
+
+        await server.receiveWhere((m) => m['type'] == 'Connect');
+        final initQs = await server.receiveWhere(
+          (m) => m['type'] == 'ModifyQuerySet',
+        );
+        final queryIds = [
+          for (final mod in (initQs['modifications']! as List).cast<JsonMap>())
+            mod['queryId']! as int,
+        ];
+        var qsVersion = initQs['newVersion']! as int;
+
+        // Initial full load of all 15 queries.
+        server.send(
+          transition(
+            startVersion: stateVersion(ts: 0),
+            endVersion: stateVersion(querySet: qsVersion, ts: 1),
+            modifications: [
+              for (var i = 0; i < subs.length; i++)
+                _queryUpdated(queryIds[i], 'v0-$i'),
+            ],
+          ).json,
+        );
+        await _waitFor(() => notified.length == 1);
+        expect(notified.last, hasLength(15));
+
+        // Incremental O(1) steady-state update to query 3 only.
+        server.send(
+          transition(
+            startVersion: stateVersion(querySet: qsVersion, ts: 1),
+            endVersion: stateVersion(querySet: qsVersion, ts: 2),
+            modifications: [_queryUpdated(queryIds[3], 'v1-3')],
+          ).json,
+        );
+        await _waitFor(() => notified.length == 2);
+        expect(notified.last, [subs[3].queryToken]);
+        expect(
+          client.localQueryResultByToken(subs[3].queryToken)?.value,
+          'v1-3',
+        );
+        expect(
+          client.localQueryResultByToken(subs[0].queryToken)?.value,
+          'v0-0',
+        );
+
+        // Unsubscribe query 5 -> next transition drops it from local cache.
+        subs[5].unsubscribe();
+        final removeMsg = await server.receiveWhere(
+          (m) =>
+              m['type'] == 'ModifyQuerySet' &&
+              ((m['modifications']! as List).single as JsonMap)['type'] ==
+                  'Remove',
+        );
+        final prevQs = qsVersion;
+        qsVersion = removeMsg['newVersion']! as int;
+        server.send(
+          transition(
+            startVersion: stateVersion(querySet: prevQs, ts: 2),
+            endVersion: stateVersion(querySet: qsVersion, ts: 3),
+            modifications: [_queryUpdated(queryIds[4], 'v1-4')],
+          ).json,
+        );
+        await _waitFor(() => notified.length == 3);
+        expect(notified.last, [subs[4].queryToken]);
+        expect(client.hasLocalQueryResultByToken(subs[5].queryToken), isFalse);
+        expect(
+          client.localQueryResultByToken(subs[4].queryToken)?.value,
+          'v1-4',
+        );
+
+        // Apply optimistic update on query 0, then drop via failed mutation.
+        final failedMut = client.mutation(
+          'items:fail',
+          noArgs,
+          optimisticUpdate: (store, _) {
+            store.setQuery(
+              anyQuery('items:get'),
+              {'i': 0.0},
+              (value: 'optimistic-0'),
+            );
+          },
+        );
+        final mutReq = await server.receiveWhere(
+          (m) => m['type'] == 'Mutation',
+        );
+        expect(
+          client.localQueryResultByToken(subs[0].queryToken)?.value,
+          'optimistic-0',
+        );
+        server.send({
+          'type': 'MutationResponse',
+          'requestId': mutReq['requestId'],
+          'success': false,
+          'result': 'boom',
+          'logLines': <String>[],
+        });
+        await expectLater(failedMut, throwsException);
+        expect(
+          client.localQueryResultByToken(subs[0].queryToken)?.value,
+          'v0-0',
+        );
+
+        // Next steady-state transition returns to incremental path cleanly.
+        final countBefore = notified.length;
+        server.send(
+          transition(
+            startVersion: stateVersion(querySet: qsVersion, ts: 3),
+            endVersion: stateVersion(querySet: qsVersion, ts: 4),
+            modifications: [_queryUpdated(queryIds[7], 'v1-7')],
+          ).json,
+        );
+        await _waitFor(() => notified.length == countBefore + 1);
+        expect(notified.last, [subs[7].queryToken]);
+        expect(
+          client.localQueryResultByToken(subs[7].queryToken)?.value,
+          'v1-7',
+        );
+      } finally {
+        await client.close();
+        await server.close();
+      }
+    });
   });
 
   group('real HTTP integration (ConvexHttpClient + Dio)', () {
@@ -943,6 +1216,51 @@ void main() {
                 .having((e) => e.data, 'data', {'limit': 100}),
           ),
         );
+      } finally {
+        httpClient.close();
+        await server.close();
+      }
+    });
+
+    test('large (>64KB) HTTP query response decodes via fused UTF-8 on worker '
+        'isolate with rich Convex values', () async {
+      final largePayload = [
+        for (var i = 0; i < 400; i++)
+          {
+            '_id': 'http_doc_$i',
+            'idx': i,
+            'big': {r'$integer': bigIntToBase64(500000000000 + i)},
+            'bytes': {r'$bytes': 'AQID'},
+            'body': 'UTF-8 café 🚀 #$i ${'z' * 120}',
+          },
+      ];
+      final server = await LoopbackConvexServer.start(
+        httpHandler: (req) async {
+          if (req.path == '/api/query') {
+            return (
+              status: 200,
+              body: {'status': 'success', 'value': largePayload},
+            );
+          }
+          return (status: 404, body: {'error': 'unknown'});
+        },
+      );
+      final httpClient = ConvexHttpClient(
+        server.address,
+        logger: instantiateNoopLogger(),
+      );
+      try {
+        final listRef =
+            makeFunctionReference<QueryType, Map<String, Value>, List<Object?>>(
+              'bulk:httpList',
+            );
+        final result = await httpClient.query(listRef, {'limit': 400.0});
+        expect(result, hasLength(400));
+        final first = result.first! as Map<String, Object?>;
+        expect(first['idx'], isA<double>());
+        expect(first['big'], 500000000000);
+        expect(first['bytes'], Uint8List.fromList([1, 2, 3]));
+        expect(first['body'], contains('UTF-8 café 🚀 #0'));
       } finally {
         httpClient.close();
         await server.close();

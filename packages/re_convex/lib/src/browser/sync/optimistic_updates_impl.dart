@@ -1,4 +1,5 @@
 // Ported from convex/src/browser/sync/optimistic_updates_impl.ts (Apache-2.0); modified for Dart.
+import 'package:meta/meta.dart';
 import 'package:re_convex/src/browser/logging.dart';
 import 'package:re_convex/src/browser/sync/function_result.dart';
 import 'package:re_convex/src/browser/sync/optimistic_updates.dart';
@@ -119,6 +120,25 @@ typedef QueryResultsMap = Map<QueryToken, Query>;
 class OptimisticQueryResults {
   QueryResultsMap _queryResults = {};
   List<_OptimisticUpdateAndId> _optimisticUpdates = [];
+
+  /// Whether any optimistic update is active.
+  @internal
+  bool get hasOptimisticUpdates => _optimisticUpdates.isNotEmpty;
+
+  /// Updates [queryToken] directly when no optimistic updates are active;
+  /// returns whether the result changed.
+  @internal
+  bool applyServerUpdate(QueryToken queryToken, Query query) {
+    final oldQuery = _queryResults[queryToken];
+    _queryResults[queryToken] = query;
+    return oldQuery == null || !identical(oldQuery.result, query.result);
+  }
+
+  /// Removes [queryToken] when no optimistic updates are active.
+  @internal
+  void removeServerQuery(QueryToken queryToken) {
+    _queryResults.remove(queryToken);
+  }
 
   /// Applies every optimistic update on top of [serverQueryResults], first
   /// dropping those of [optimisticUpdatesToDrop]; returns the changed

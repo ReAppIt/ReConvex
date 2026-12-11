@@ -61,6 +61,8 @@ final class Unsubscribe<T> {
 final class _QueryInfo {
   _QueryInfo({
     required this.queryToken,
+    required this.order,
+    required this.isPaginated,
     required this.decode,
     required this.callback,
     required this.onError,
@@ -68,12 +70,15 @@ final class _QueryInfo {
   });
 
   final QueryToken queryToken;
+  final int order;
+  final bool isPaginated;
   // Turns the raw local result into the callback's type.
   final Object? Function(Object? result) decode;
   final void Function(Object? result) callback;
   final void Function(Object error)? onError;
   final void Function() unsubscribe;
   bool hasEverRun = false;
+  bool unsubscribed = false;
 }
 
 /// Subscribes to Convex query functions and runs mutations and actions over
@@ -101,7 +106,10 @@ class ConvexClient {
     }
   }
 
-  final List<_QueryInfo> _listeners = [];
+  final Map<QueryToken, List<_QueryInfo>> _listenersByToken = {};
+  final List<_QueryInfo> _unrunListeners = [];
+  int _nextListenerOrder = 0;
+  int _listenerCount = 0;
   BaseConvexClient? _client;
   PaginatedQueryClient? _paginatedClient;
   // A synthetic server event to run callbacks the first time.
@@ -153,17 +161,19 @@ class ConvexClient {
     // ...but we still need to bookkeep callbacks to actually call them.
     final queryInfo = _QueryInfo(
       queryToken: queryToken,
+      order: _nextListenerOrder++,
+      isPaginated: false,
       decode: query.decodeResult,
       callback: (result) => callback(result as R),
       onError: onError,
       unsubscribe: unsubscribe,
     );
-    _listeners.add(queryInfo);
+    _addListener(queryInfo);
 
     // A result in memory runs the callback soon, not on a server update.
-    if (_queryResultReady(queryToken) &&
-        _callNewListenersWithCurrentValuesTimer == null) {
-      _callNewListenersWithCurrentValuesTimer = Timer(
+    if (_queryResultReady(queryToken)) {
+      _unrunListeners.add(queryInfo);
+      _callNewListenersWithCurrentValuesTimer ??= Timer(
         Duration.zero,
         _callNewListenersWithCurrentValues,
       );
@@ -177,14 +187,14 @@ class ConvexClient {
           return;
         }
         unsubscribed = true;
-        _listeners.remove(queryInfo);
+        _removeListener(queryInfo);
         unsubscribe();
       },
       () => switch (client.localQueryResultByToken(queryToken)) {
         null => null,
         (:final value) => (value: query.decodeResult(value)),
       },
-      () => client.localQueryLogs(queryToken),
+      () => client.localQueryLogsByToken(queryToken),
     );
   }
 
@@ -216,17 +226,19 @@ class ConvexClient {
 
     final queryInfo = _QueryInfo(
       queryToken: paginatedQueryToken,
+      order: _nextListenerOrder++,
+      isPaginated: true,
       decode: (result) => _typed<Item>(result! as PaginatedQueryResult<Value>),
       callback: (result) => callback(result! as PaginatedQueryResult<Item>),
       onError: onError,
       unsubscribe: unsubscribe,
     );
-    _listeners.add(queryInfo);
+    _addListener(queryInfo);
 
     // A result already in memory runs the callback soon.
-    if (paginatedClient.localQueryResultByToken(paginatedQueryToken) != null &&
-        _callNewListenersWithCurrentValuesTimer == null) {
-      _callNewListenersWithCurrentValuesTimer = Timer(
+    if (paginatedClient.localQueryResultByToken(paginatedQueryToken) != null) {
+      _unrunListeners.add(queryInfo);
+      _callNewListenersWithCurrentValuesTimer ??= Timer(
         Duration.zero,
         _callNewListenersWithCurrentValues,
       );
@@ -240,7 +252,7 @@ class ConvexClient {
           return;
         }
         unsubscribed = true;
-        _listeners.remove(queryInfo);
+        _removeListener(queryInfo);
         unsubscribe();
       },
       () {
@@ -254,22 +266,64 @@ class ConvexClient {
     );
   }
 
+  void _addListener(_QueryInfo queryInfo) {
+    (_listenersByToken[queryInfo.queryToken] ??= []).add(queryInfo);
+    _listenerCount++;
+  }
+
+  void _removeListener(_QueryInfo queryInfo) {
+    queryInfo.unsubscribed = true;
+    final list = _listenersByToken[queryInfo.queryToken];
+    if (list != null && list.remove(queryInfo)) {
+      _listenerCount--;
+      if (list.isEmpty) {
+        _listenersByToken.remove(queryInfo.queryToken);
+      }
+    }
+  }
+
   static PaginatedQueryResult<Item> _typed<Item>(
     PaginatedQueryResult<Value> result,
-  ) => PaginatedQueryResult<Item>(
-    results: List<Item>.generate(
-      result.results.length,
-      (i) => result.results[i] as Item,
-      growable: true,
-    ),
-    status: result.status,
-    loadMore: result.loadMore,
-  );
+  ) {
+    final results = result.results;
+    if (results is List<Item>) {
+      return PaginatedQueryResult<Item>(
+        results: results,
+        status: result.status,
+        loadMore: result.loadMore,
+      );
+    }
+    return PaginatedQueryResult<Item>(
+      results: List<Item>.generate(
+        results.length,
+        (i) => results[i] as Item,
+        growable: true,
+      ),
+      status: result.status,
+      loadMore: result.loadMore,
+    );
+  }
 
   // Run callbacks that never ran, if their query has a result now.
   void _callNewListenersWithCurrentValues() {
     _callNewListenersWithCurrentValuesTimer = null;
-    _transitionImpl(const <QueryToken>{}, callNewListeners: true);
+    if (_unrunListeners.isEmpty) return;
+    final pending = _unrunListeners.toList();
+    _unrunListeners.clear();
+    for (final queryInfo in pending) {
+      if (queryInfo.unsubscribed || queryInfo.hasEverRun) continue;
+      final ready = queryInfo.isPaginated
+          ? _paginatedClient?.localQueryResultByToken(
+                  PaginatedQueryToken(queryInfo.queryToken),
+                ) !=
+                null
+          : client.hasLocalQueryResultByToken(queryInfo.queryToken);
+      if (ready) {
+        _invokeListener(queryInfo);
+      } else {
+        _unrunListeners.add(queryInfo);
+      }
+    }
   }
 
   bool _queryResultReady(QueryToken queryToken) =>
@@ -284,7 +338,9 @@ class ConvexClient {
     _callNewListenersWithCurrentValuesTimer?.cancel();
     _callNewListenersWithCurrentValuesTimer = null;
     // prevent pending updates
-    _listeners.clear();
+    _listenersByToken.clear();
+    _unrunListeners.clear();
+    _listenerCount = 0;
     _closed = true;
     _paginatedClient = null;
     return client.close();
@@ -316,65 +372,83 @@ class ConvexClient {
     client.setAdminAuth(token, identity);
   }
 
-  void _transition(ExtendedTransition transition) => _transitionImpl({
-    for (final query in transition.queries) query.token,
-    for (final query in transition.paginatedQueries) query.token,
-  });
+  void _transition(ExtendedTransition transition) {
+    if (_listenerCount == 0) return;
+    final queries = transition.queries;
+    final paginatedQueries = transition.paginatedQueries;
+    final total = queries.length + paginatedQueries.length;
+    if (total == 0) return;
 
-  void _transitionImpl(
-    Set<QueryToken> updatedQueries, {
-    bool callNewListeners = false,
-  }) {
-    // Deduping subscriptions happens in the BaseConvexClient, so not much to do here.
-    if (_listeners.isEmpty) return;
-
-    // Call all callbacks in the order they were registered
-    for (final queryInfo in _listeners.toList()) {
-      final queryToken = queryInfo.queryToken;
-      final isPaginatedQuery = serializedQueryTokenIsPaginated(queryToken);
-
-      final shouldRun =
-          updatedQueries.contains(queryToken) ||
-          (callNewListeners &&
-              !queryInfo.hasEverRun &&
-              (isPaginatedQuery
-                  ? _paginatedClient?.localQueryResultByToken(
-                          PaginatedQueryToken(queryToken),
-                        ) !=
-                        null
-                  : client.hasLocalQueryResultByToken(queryToken)));
-
-      if (shouldRun) {
-        queryInfo.hasEverRun = true;
-        Object? newValue;
-        try {
-          final Object? result;
-          if (isPaginatedQuery) {
-            final paginated = _paginatedClient?.localQueryResultByToken(
-              PaginatedQueryToken(queryToken),
-            );
-            if (paginated == null) continue;
-            result = paginated;
-          } else {
-            final local = client.localQueryResultByToken(queryToken);
-            // A typed callback can't receive "loading".
-            if (local == null) continue;
-            result = local.value;
-          }
-          newValue = queryInfo.decode(result);
-        } on Object catch (error, stackTrace) {
-          final onError = queryInfo.onError;
-          if (onError != null) {
-            onError(error);
-          } else {
-            // Make some noise without unsubscribing or failing to call other callbacks.
-            Zone.current.handleUncaughtError(error, stackTrace);
-          }
-          continue;
+    if (total == 1) {
+      final token = queries.length == 1
+          ? queries.first.token
+          : paginatedQueries.first.token;
+      final list = _listenersByToken[token];
+      if (list == null || list.isEmpty) return;
+      if (list.length == 1) {
+        _invokeListener(list.first);
+      } else {
+        for (final queryInfo in list.toList()) {
+          _invokeListener(queryInfo);
         }
-        queryInfo.callback(newValue);
       }
+      return;
     }
+
+    List<_QueryInfo>? toRun;
+    var matchedTokens = 0;
+    for (final query in queries) {
+      final list = _listenersByToken[query.token];
+      if (list == null || list.isEmpty) continue;
+      (toRun ??= []).addAll(list);
+      matchedTokens++;
+    }
+    for (final query in paginatedQueries) {
+      final list = _listenersByToken[query.token];
+      if (list == null || list.isEmpty) continue;
+      (toRun ??= []).addAll(list);
+      matchedTokens++;
+    }
+    if (toRun == null) return;
+    // Call callbacks in the order they were registered.
+    if (matchedTokens > 1) {
+      toRun.sort((a, b) => a.order.compareTo(b.order));
+    }
+    for (final queryInfo in toRun) {
+      _invokeListener(queryInfo);
+    }
+  }
+
+  void _invokeListener(_QueryInfo queryInfo) {
+    queryInfo.hasEverRun = true;
+    final queryToken = queryInfo.queryToken;
+    Object? newValue;
+    try {
+      final Object? result;
+      if (queryInfo.isPaginated) {
+        final paginated = _paginatedClient?.localQueryResultByToken(
+          PaginatedQueryToken(queryToken),
+        );
+        if (paginated == null) return;
+        result = paginated;
+      } else {
+        final local = client.localQueryResultByToken(queryToken);
+        // A typed callback can't receive "loading".
+        if (local == null) return;
+        result = local.value;
+      }
+      newValue = queryInfo.decode(result);
+    } on Object catch (error, stackTrace) {
+      final onError = queryInfo.onError;
+      if (onError != null) {
+        onError(error);
+      } else {
+        // Make some noise without unsubscribing or failing to call other callbacks.
+        Zone.current.handleUncaughtError(error, stackTrace);
+      }
+      return;
+    }
+    queryInfo.callback(newValue);
   }
 
   /// Runs [mutation]; [optimisticUpdate] updates local query results until

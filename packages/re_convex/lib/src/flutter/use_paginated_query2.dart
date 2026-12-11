@@ -1,6 +1,5 @@
 // Ported from convex/src/react/use_paginated_query2.ts (Apache-2.0); modified for Dart.
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:meta/meta.dart';
@@ -49,7 +48,16 @@ UsePaginatedQueryResult<Item> usePaginatedQuery_experimental<A, Item>(
   }
   final argsObject = skip ? const <String, Value>{} : parseArgs(args);
   final queryName = getFunctionName(query);
-  final argsJson = skip ? '' : jsonEncode(convexToJson(argsObject));
+  final stateRef = useRef<_UsePaginatedQueryState?>(null);
+  final prevState = stateRef.value;
+  final argsJson = skip
+      ? ''
+      : (prevState != null &&
+                !prevState.skip &&
+                getFunctionName(prevState.query) == queryName &&
+                convexArgsFreshEqual(prevState.args, argsObject)
+            ? prevState.argsJson
+            : convexToJsonString(argsObject));
 
   final convexClient = useConvex();
   final logger = convexClient.logger;
@@ -76,7 +84,6 @@ UsePaginatedQueryResult<Item> usePaginatedQuery_experimental<A, Item>(
 
   final context = useContext();
   final rebuild = useState(0);
-  final stateRef = useRef<_UsePaginatedQueryState?>(null);
   final rebuildScheduledRef = useRef(false);
   void setState(_UsePaginatedQueryState state) {
     stateRef.value = state;

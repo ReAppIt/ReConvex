@@ -91,8 +91,11 @@ class RequestManager {
   /// Returns the request id and result when the request finished and its
   /// optimistic update can be dropped.
   ({RequestId requestId, FunctionResult result})? onResponse(
-    ServerMessage response,
-  ) {
+    ServerMessage response, {
+    bool ownedJson = false,
+    bool valuesDecoded = false,
+    Long? responseTs,
+  }) {
     final requestId = response.json['requestId']! as int;
     final requestInfo = _inflightRequests[requestId];
     if (requestInfo == null) {
@@ -122,17 +125,29 @@ class RequestManager {
 
     FunctionResult result;
     if (success) {
+      final rawValue = response.json['result'];
       result = FunctionSuccess(
         logLines: logLines,
-        value: jsonToConvex(response.json['result']),
+        value: valuesDecoded
+            ? rawValue
+            : (ownedJson
+                  ? jsonToConvexOwned(rawValue)
+                  : jsonToConvex(rawValue)),
       );
     } else {
       final errorMessage = response.json['result']! as String;
       logForFunction(_logger, LogLevel.error, udfType, udfPath, errorMessage);
+      final rawErrorData = response.json['errorData'];
       result = FunctionFailure(
         errorMessage: errorMessage,
         errorData: response.json.containsKey('errorData')
-            ? (value: jsonToConvex(response.json['errorData']))
+            ? (
+                value: valuesDecoded
+                    ? rawErrorData
+                    : (ownedJson
+                          ? jsonToConvexOwned(rawErrorData)
+                          : jsonToConvex(rawErrorData)),
+              )
             : null,
         logLines: logLines,
       );
@@ -158,7 +173,7 @@ class RequestManager {
     // Resolve after the transition past this timestamp: read your writes.
     requestInfo.status = _RequestStatus.completed(
       result: result,
-      ts: MutationResponse(response.json).ts,
+      ts: responseTs ?? MutationResponse(response.json).ts,
       onResolve: onResolve,
     );
 
