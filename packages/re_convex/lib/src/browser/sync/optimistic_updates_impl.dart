@@ -127,29 +127,31 @@ class OptimisticQueryResults {
     QueryResultsMap serverQueryResults,
     Set<RequestId> optimisticUpdatesToDrop,
   ) {
-    _optimisticUpdates = _optimisticUpdates
-        .where(
-          (updateAndId) =>
-              !optimisticUpdatesToDrop.contains(updateAndId.mutationId),
-        )
-        .toList();
+    if (_optimisticUpdates.isNotEmpty && optimisticUpdatesToDrop.isNotEmpty) {
+      _optimisticUpdates = [
+        for (final updateAndId in _optimisticUpdates)
+          if (!optimisticUpdatesToDrop.contains(updateAndId.mutationId))
+            updateAndId,
+      ];
+    }
 
     final oldQueryResults = _queryResults;
     _queryResults = Map.of(serverQueryResults);
-    final localStore = _OptimisticLocalStoreImpl(_queryResults);
-    for (final updateAndId in _optimisticUpdates) {
-      updateAndId.update(localStore);
+    if (_optimisticUpdates.isNotEmpty) {
+      final localStore = _OptimisticLocalStoreImpl(_queryResults);
+      for (final updateAndId in _optimisticUpdates) {
+        updateAndId.update(localStore);
+      }
     }
 
     // To find the changed queries, just do a shallow comparison
     final changedQueries = <QueryToken>[];
-    for (final MapEntry(key: queryToken, value: query)
-        in _queryResults.entries) {
+    _queryResults.forEach((queryToken, query) {
       final oldQuery = oldQueryResults[queryToken];
       if (oldQuery == null || !identical(oldQuery.result, query.result)) {
         changedQueries.add(queryToken);
       }
-    }
+    });
 
     return changedQueries;
   }

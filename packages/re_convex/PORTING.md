@@ -7,11 +7,11 @@ upstream source. This file is the map.
 
 | Project | Version | Source |
 |---|---|---|
-| `convex` | 1.46.0 | [`src`](https://github.com/get-convex/convex-js/tree/npm/1.46.0/src) |
-| `convex` tests | `d06849d16e` | the last public commit with the client tests; the 1.46.0 tag has none |
+| `convex` | 1.51.2 | [`src`](https://github.com/get-convex/convex-js/tree/npm/1.51.2/src) |
+| `convex` tests | `d06849d16e` | the last public commit with the client tests; the 1.51.2 tag has none |
 
-`lib/src/index.dart` keeps upstream's `version`, 1.46.0. The client sends it
-in the sync path (`/api/1.46.0/sync`) and the `Convex-Client: npm-1.46.0`
+`lib/src/index.dart` keeps upstream's `version`, 1.51.2. The client sends it
+in the sync path (`/api/1.51.2/sync`) and the `Convex-Client: npm-1.51.2`
 header, and the server checks it. The package's own version is
 `packageVersion` in `lib/src/version.dart`.
 
@@ -173,7 +173,7 @@ upstream's test helpers. New tests: `dom_web_socket`, `web_socket_manager`,
 
 ## Updating to a new upstream release
 
-1. Diff the upstream files in the map between `npm/1.46.0` and the new tag,
+1. Diff the upstream files in the map between `npm/1.51.2` and the new tag,
    starting with `index.ts` and `browser/sync/protocol.ts`: the server retires
    old client versions.
 2. Apply the same change to the matching Dart file and test.

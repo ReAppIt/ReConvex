@@ -259,5 +259,41 @@ void main() {
       expect(out, contains('LogsDocMacros get macros'));
       expect(out, isNot(contains('AnalysesDocProductsItemMacros')));
     });
+
+    test('deduplicates colliding decoder names across modules', () async {
+      final listOfStrings = {
+        'type': 'array',
+        'value': {'type': 'string'},
+      };
+      final out = await _generate(
+        _spec(
+          [
+            _function('a_b.js:c', returns: listOfStrings),
+            _function('a/b.js:c', returns: listOfStrings),
+          ].join(', '),
+        ),
+      );
+      expect(out, contains(r'List<String> _$decodeABCResult('));
+      expect(out, contains(r'List<String> _$decodeABCResult2('));
+    });
+
+    test('maps v.function() without warning', () async {
+      final out = await _generate(
+        _spec(
+          _function(
+            'tasks.js:schedule',
+            args: _object({
+              'callback': {'type': 'function', 'fnType': 'mutation'},
+            }),
+            returns: {'type': 'function'},
+          ),
+        ),
+      );
+      expect(out, contains('required String callback'));
+      expect(
+        out,
+        contains('FunctionReference<QueryType, TasksScheduleArgs, String>'),
+      );
+    });
   });
 }

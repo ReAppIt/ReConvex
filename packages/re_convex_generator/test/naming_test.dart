@@ -27,6 +27,7 @@ void main() {
 
     test('stringLiteral escapes Dart string syntax', () {
       expect(stringLiteral(r"it's $x"), r"'it\'s \$x'");
+      expect(stringLiteral('a\tb\x00c'), r"'a\tb\x00c'");
     });
   });
 }

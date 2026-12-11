@@ -97,7 +97,7 @@ const Map<String, Duration> _serverDisconnectErrors = {
   'TableSummariesUnavailable': Duration(milliseconds: 1000),
   // More ErrorMetadata::overloaded()
   'VectorIndexTooLarge': Duration(milliseconds: 3000),
-  'SearchIndexTooLarge': Duration(milliseconds: 3000),
+  'TextIndexTooLarge': Duration(milliseconds: 3000),
   'TooManyWritesInTimePeriod': Duration(milliseconds: 3000),
 };
 
@@ -163,7 +163,12 @@ class WebSocketManager {
   String? _lastCloseReason = 'InitialConnect';
 
   // The split-up Transition currently being received.
-  ({List<String> chunks, int totalParts, String transitionId})?
+  ({
+    StringBuffer buffer,
+    int partsReceived,
+    int totalParts,
+    String transitionId,
+  })?
   _transitionChunkBuffer;
 
   /// Upon HTTPS/WSS failure, the first jittered backoff duration.
@@ -250,14 +255,15 @@ class WebSocketManager {
     }
 
     final current = _transitionChunkBuffer ??= (
-      chunks: <String>[],
+      buffer: StringBuffer(),
+      partsReceived: 0,
       totalParts: chunk.totalParts,
       transitionId: chunk.transitionId,
     );
 
-    if (chunk.partNumber != current.chunks.length) {
+    if (chunk.partNumber != current.partsReceived) {
       // Throwing an error doesn't crash the client, so clear the buffer.
-      final expectedLength = current.chunks.length;
+      final expectedLength = current.partsReceived;
       _transitionChunkBuffer = null;
       throw FormatException(
         'TransitionChunk received out of order: expected part '
@@ -265,10 +271,10 @@ class WebSocketManager {
       );
     }
 
-    current.chunks.add(chunk.chunk);
-
-    if (current.chunks.length == chunk.totalParts) {
-      final fullJson = current.chunks.join();
+    current.buffer.write(chunk.chunk);
+    final nextPartsReceived = current.partsReceived + 1;
+    if (nextPartsReceived == chunk.totalParts) {
+      final fullJson = current.buffer.toString();
       _transitionChunkBuffer = null;
 
       final transition = parseServerMessage(jsonDecode(fullJson) as JsonMap);
@@ -279,6 +285,12 @@ class WebSocketManager {
       }
       return Transition(transition.json);
     }
+    _transitionChunkBuffer = (
+      buffer: current.buffer,
+      partsReceived: nextPartsReceived,
+      totalParts: current.totalParts,
+      transitionId: current.transitionId,
+    );
 
     return null;
   }
@@ -438,11 +450,6 @@ class WebSocketManager {
 
   /// Sends [message]; returns whether it might have been sent.
   bool sendMessage(ClientMessage message) {
-    final messageForLog = <String, Object?>{
-      'type': message.type,
-      if (message.type == 'Authenticate' && message.json['tokenType'] == 'User')
-        'value': '...${_last7(message.json['value']! as String)}',
-    };
     final socket = _socket;
     if (socket is _Ready && socket.paused == _Paused.no) {
       final encodedMessage = encodeClientMessage(message);
@@ -457,18 +464,28 @@ class WebSocketManager {
         );
         _closeAndReconnect('FailedToSendMessage');
       }
-      _logVerbose(
-        '${sent ? 'sent' : 'failed to send'} message with type '
-        '${message.type}: ${jsonEncode(messageForLog)}',
-      );
+      if (isVerboseLogging(_logger)) {
+        _logVerbose(
+          '${sent ? 'sent' : 'failed to send'} message with type '
+          '${message.type}: ${_formatMessageForLog(message)}',
+        );
+      }
       return true;
     }
-    _logVerbose(
-      'message not sent (socket state: ${_socket.state}, paused: '
-      '${_pausedOf(_socket)}): ${jsonEncode(messageForLog)}',
-    );
+    if (isVerboseLogging(_logger)) {
+      _logVerbose(
+        'message not sent (socket state: ${_socket.state}, paused: '
+        '${_pausedOf(_socket)}): ${_formatMessageForLog(message)}',
+      );
+    }
     return false;
   }
+
+  static String _formatMessageForLog(ClientMessage message) => jsonEncode({
+    'type': message.type,
+    if (message.type == 'Authenticate' && message.json['tokenType'] == 'User')
+      'value': '...${_last7(message.json['value']! as String)}',
+  });
 
   static String _last7(String value) =>
       value.length <= 7 ? value : value.substring(value.length - 7);
@@ -595,6 +612,10 @@ class WebSocketManager {
       case _Stopped():
       case _Disconnected():
       case _Ready():
+        _reconnectDueToServerInactivityTimeout?.cancel();
+        _reconnectDueToServerInactivityTimeout = null;
+        _scheduledReconnect?.timer.cancel();
+        _scheduledReconnect = null;
         _cleanupNetworkListener();
         final result = _close();
         _socket = const _Stopped();
@@ -752,29 +773,36 @@ class WebSocketManager {
         // How far behind the client clock is, inflated by Connect's latency.
         clientClockSkew -
         serverTs / 1000000; // server time when transition was sent
-    final prettyTransitionTime = '${transitionTransitTime.round()}ms';
-    final prettyMessageMB = '${(messageLength / 10000).round() / 100}MB';
-    final bytesPerSecond = messageLength / (transitionTransitTime / 1000);
-    final prettyBytesPerSecond =
-        '${(bytesPerSecond / 10000).round() / 100}MB per second';
-    _logVerbose(
-      'received $prettyMessageMB transition in $prettyTransitionTime at '
-      '$prettyBytesPerSecond',
-    );
+    final verbose = isVerboseLogging(_logger);
+    final isLarge = messageLength > 20000000;
+    final isSlow = transitionTransitTime > 20000;
+    if (verbose || isLarge || isSlow) {
+      final prettyTransitionTime = '${transitionTransitTime.round()}ms';
+      final prettyMessageMB = '${(messageLength / 10000).round() / 100}MB';
+      if (verbose) {
+        final bytesPerSecond = messageLength / (transitionTransitTime / 1000);
+        final prettyBytesPerSecond =
+            '${(bytesPerSecond / 10000).round() / 100}MB per second';
+        _logVerbose(
+          'received $prettyMessageMB transition in $prettyTransitionTime at '
+          '$prettyBytesPerSecond',
+        );
+      }
 
-    // Warnings that will show up for *all users*, so don't be too aggressive.
-    if (messageLength > 20000000) {
-      // Big enough that the developer should be made aware of this.
-      _logger.log(
-        'received query results totaling more that 20MB ($prettyMessageMB) '
-        'which will take a long time to download on slower connections',
-      );
-    } else if (transitionTransitTime > 20000) {
-      // Weak connections, sleeping or backgrounded apps can cause this too.
-      _logger.log(
-        'received query results totaling $prettyMessageMB which took more '
-        'than 20s to arrive ($prettyTransitionTime)',
-      );
+      // Warnings that will show up for *all users*, so don't be too aggressive.
+      if (isLarge) {
+        // Big enough that the developer should be made aware of this.
+        _logger.log(
+          'received query results totaling more that 20MB ($prettyMessageMB) '
+          'which will take a long time to download on slower connections',
+        );
+      } else if (isSlow) {
+        // Weak connections, sleeping or backgrounded apps can cause this too.
+        _logger.log(
+          'received query results totaling $prettyMessageMB which took more '
+          'than 20s to arrive ($prettyTransitionTime)',
+        );
+      }
     }
 
     if (_debug) {

@@ -32,7 +32,7 @@ _Started _start(
 }) {
   final events = <String>[];
   final manager = WebSocketManager(
-    Uri.parse('ws://127.0.0.1:3210/api/1.46.0/sync'),
+    Uri.parse('ws://127.0.0.1:3210/api/1.51.2/sync'),
     onOpen: (meta) =>
         events.add('open:${meta.connectionCount}:${meta.lastCloseReason}'),
     onResume: () => events.add('resume'),
@@ -292,6 +292,51 @@ void main() {
       expect(started.events.last, 'message:Transition');
 
       unawaited(started.manager.terminate());
+      async.flushMicrotasks();
+    });
+  });
+
+  test('TextIndexTooLarge backs off by 3 seconds', () {
+    fakeAsync((async) {
+      final ws = InMemoryWebSocket();
+      final (:manager, events: _) = _start(ws, synced: false);
+      async.flushMicrotasks();
+
+      ws.close(1011, 'TextIndexTooLarge');
+      async.flushMicrotasks();
+      _elapse(async, 2999);
+      expect(ws.connectedUris, hasLength(1));
+      _elapse(async, 1);
+      expect(ws.connectedUris, hasLength(2));
+
+      unawaited(manager.terminate());
+      async.flushMicrotasks();
+    });
+  });
+
+  test('stop while disconnected cancels pending reconnect timer', () {
+    fakeAsync((async) {
+      final ws = InMemoryWebSocket();
+      final (:manager, events: _) = _start(ws);
+      async.flushMicrotasks();
+
+      ws.close();
+      async.flushMicrotasks();
+      expect(manager.socketState(), 'disconnected');
+
+      unawaited(manager.stop());
+      async.flushMicrotasks();
+      expect(manager.socketState(), 'stopped');
+
+      _elapse(async, 60000);
+      expect(ws.connectedUris, hasLength(1));
+      expect(async.pendingTimers, isEmpty);
+
+      manager.tryRestart();
+      async.flushMicrotasks();
+      expect(ws.connectedUris, hasLength(2));
+
+      unawaited(manager.terminate());
       async.flushMicrotasks();
     });
   });

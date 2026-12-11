@@ -17,6 +17,7 @@ final class _UsePaginatedQueryState {
   const _UsePaginatedQueryState({
     required this.query,
     required this.args,
+    required this.argsJson,
     required this.id,
     required this.queries,
     required this.skip,
@@ -24,6 +25,7 @@ final class _UsePaginatedQueryState {
 
   final FunctionReference<QueryType, Object?, Object?> query;
   final Map<String, Value> args;
+  final String argsJson;
   final int id;
   // Zero or one queries, under `paginatedQuery`.
   final Map<String, QueryRequest> queries;
@@ -46,6 +48,8 @@ UsePaginatedQueryResult<Item> usePaginatedQuery_experimental<A, Item>(
     );
   }
   final argsObject = skip ? const <String, Value>{} : parseArgs(args);
+  final queryName = getFunctionName(query);
+  final argsJson = skip ? '' : jsonEncode(convexToJson(argsObject));
 
   final convexClient = useConvex();
   final logger = convexClient.logger;
@@ -55,6 +59,7 @@ UsePaginatedQueryResult<Item> usePaginatedQuery_experimental<A, Item>(
     return _UsePaginatedQueryState(
       query: query,
       args: argsObject,
+      argsJson: argsJson,
       id: id,
       queries: skip
           ? const {}
@@ -72,9 +77,13 @@ UsePaginatedQueryResult<Item> usePaginatedQuery_experimental<A, Item>(
   final context = useContext();
   final rebuild = useState(0);
   final stateRef = useRef<_UsePaginatedQueryState?>(null);
+  final rebuildScheduledRef = useRef(false);
   void setState(_UsePaginatedQueryState state) {
     stateRef.value = state;
+    if (rebuildScheduledRef.value) return;
+    rebuildScheduledRef.value = true;
     scheduleMicrotask(() {
+      rebuildScheduledRef.value = false;
       if (context.mounted) rebuild.value++;
     });
   }
@@ -82,9 +91,8 @@ UsePaginatedQueryResult<Item> usePaginatedQuery_experimental<A, Item>(
   // `currState` is the state that we'll render based on.
   var currState = stateRef.value ??= createInitialState();
   // New function, args, or skip? New paginated query!
-  if (getFunctionName(query) != getFunctionName(currState.query) ||
-      jsonEncode(convexToJson(argsObject)) !=
-          jsonEncode(convexToJson(currState.args)) ||
+  if (queryName != getFunctionName(currState.query) ||
+      argsJson != currState.argsJson ||
       skip != currState.skip) {
     currState = stateRef.value = createInitialState();
   }
@@ -133,7 +141,11 @@ UsePaginatedQueryResult<Item> usePaginatedQuery_experimental<A, Item>(
 
   final paginated = result.value! as PaginatedQueryResult<Object?>;
   return UsePaginatedQueryResult(
-    results: paginated.results.cast<Item>(),
+    results: List<Item>.generate(
+      paginated.results.length,
+      (i) => paginated.results[i] as Item,
+      growable: true,
+    ),
     status: paginated.status,
     isLoading:
         paginated.status == PaginationStatus.loadingFirstPage ||

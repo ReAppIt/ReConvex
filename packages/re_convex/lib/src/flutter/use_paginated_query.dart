@@ -27,6 +27,7 @@ final class _UsePaginatedQueryState {
   const _UsePaginatedQueryState({
     required this.query,
     required this.args,
+    required this.argsJson,
     required this.id,
     required this.nextPageKey,
     required this.pageKeys,
@@ -37,6 +38,7 @@ final class _UsePaginatedQueryState {
 
   final FunctionReference<QueryType, Object?, Object?> query;
   final Map<String, Value> args;
+  final String argsJson;
   final int id;
   final _QueryPageKey nextPageKey;
   final List<_QueryPageKey> pageKeys;
@@ -53,6 +55,7 @@ final class _UsePaginatedQueryState {
   }) => _UsePaginatedQueryState(
     query: query,
     args: args,
+    argsJson: argsJson,
     id: id,
     nextPageKey: nextPageKey ?? this.nextPageKey,
     pageKeys: pageKeys ?? this.pageKeys,
@@ -179,13 +182,14 @@ UsePaginatedQueryResult<Item> usePaginatedQuery<A, Item>(
   }
   final argsObject = skip ? const <String, Value>{} : parseArgs(args);
   final queryName = getFunctionName(query);
-  final argsJson = jsonEncode(convexToJson(argsObject));
+  final argsJson = skip ? '' : jsonEncode(convexToJson(argsObject));
   final createInitialState = useMemoized(
     () => () {
       final id = nextPaginationId();
       final state = _UsePaginatedQueryState(
         query: query,
         args: argsObject,
+        argsJson: argsJson,
         id: id,
         nextPageKey: 1,
         pageKeys: skip ? const [] : const [0],
@@ -211,12 +215,16 @@ UsePaginatedQueryResult<Item> usePaginatedQuery<A, Item>(
   final context = useContext();
   final rebuild = useState(0);
   final stateRef = useRef<_UsePaginatedQueryState?>(null);
+  final rebuildScheduledRef = useRef(false);
   // Applies now and rebuilds after this build, which can't rebuild itself.
   void setState(
     _UsePaginatedQueryState Function(_UsePaginatedQueryState) update,
   ) {
     stateRef.value = update(stateRef.value!);
+    if (rebuildScheduledRef.value) return;
+    rebuildScheduledRef.value = true;
     scheduleMicrotask(() {
+      rebuildScheduledRef.value = false;
       if (context.mounted) rebuild.value++;
     });
   }
@@ -224,7 +232,7 @@ UsePaginatedQueryResult<Item> usePaginatedQuery<A, Item>(
   // `currState` is the state that we'll render based on.
   var currState = stateRef.value ??= createInitialState();
   if (getFunctionName(currState.query) != queryName ||
-      jsonEncode(convexToJson(currState.args)) != argsJson ||
+      currState.argsJson != argsJson ||
       currState.skip != skip) {
     currState = stateRef.value = createInitialState();
   }
@@ -232,7 +240,7 @@ UsePaginatedQueryResult<Item> usePaginatedQuery<A, Item>(
 
   final resultsObject = useQueries(currState.queries);
 
-  final allItems = <Object?>[];
+  final allItems = <Item>[];
   PaginationResult<Object?>? maybeLastResult;
   for (final pageKey in currState.pageKeys) {
     final currResult = resultsObject['$pageKey'];
@@ -278,10 +286,12 @@ UsePaginatedQueryResult<Item> usePaginatedQuery<A, Item>(
       maybeLastResult = null;
       break;
     }
-    allItems.addAll(result.page);
+    for (final item in result.page) {
+      allItems.add(item as Item);
+    }
   }
 
-  final results = allItems.cast<Item>();
+  final results = allItems;
   final lastResult = maybeLastResult;
   if (lastResult == null) {
     final firstPage = currState.nextPageKey == 1;
@@ -474,8 +484,7 @@ void insertAtPosition<A, Item>({
       <String, List<({A args, ({PaginationResult<Item> value})? value})>>{};
   for (final query in queries) {
     final queryArgs = parseArgs(query.args);
-    if (argsToMatch != null &&
-        !argsToMatch.keys.every((k) => argsToMatch[k] == queryArgs[k])) {
+    if (!_matches(argsToMatch, queryArgs)) {
       continue;
     }
     final key = jsonEncode(
@@ -509,33 +518,35 @@ void _insertAtPositionInPages<A, Item>({
 }) {
   final asc = sortOrder == SortOrder.asc;
   final insertedKey = sortKeyFromItem(item);
-  final sortedPages = <_LoadedResult<A, Item>>[
+  final sortedPages = <({_LoadedResult<A, Item> page, Value firstKey})>[
     for (final q in pageQueries)
       if (q.value != null && q.value!.value.page.isNotEmpty)
-        (args: q.args, value: q.value!.value),
+        (
+          page: (args: q.args, value: q.value!.value),
+          firstKey: sortKeyFromItem(q.value!.value.page[0]),
+        ),
   ];
-  sortedPages.sort((a, b) {
-    final aKey = sortKeyFromItem(a.value.page[0]);
-    final bKey = sortKeyFromItem(b.value.page[0]);
-    return asc ? compareValues(aKey, bKey) : compareValues(bKey, aKey);
-  });
+  sortedPages.sort(
+    (a, b) => asc
+        ? compareValues(a.firstKey, b.firstKey)
+        : compareValues(b.firstKey, a.firstKey),
+  );
 
   // check if the inserted element is before the first page
   if (sortedPages.isEmpty) {
     // no pages, so don't update until they load
     return;
   }
-  final firstLoadedPage = sortedPages.first;
-  final firstPageKey = sortKeyFromItem(firstLoadedPage.value.page[0]);
+  final firstLoaded = sortedPages.first;
   final isBeforeFirstPage = asc
-      ? compareValues(insertedKey, firstPageKey) <= 0
-      : compareValues(insertedKey, firstPageKey) >= 0;
+      ? compareValues(insertedKey, firstLoaded.firstKey) <= 0
+      : compareValues(insertedKey, firstLoaded.firstKey) >= 0;
   if (isBeforeFirstPage) {
-    if (_paginationOpt(firstLoadedPage.args, 'cursor') == null) {
-      localQueryStore.setQuery(paginatedQuery, firstLoadedPage.args, (
-        value: _withPage(firstLoadedPage.value, [
+    if (_paginationOpt(firstLoaded.page.args, 'cursor') == null) {
+      localQueryStore.setQuery(paginatedQuery, firstLoaded.page.args, (
+        value: _withPage(firstLoaded.page.value, [
           item,
-          ...firstLoadedPage.value.page,
+          ...firstLoaded.page.value.page,
         ]),
       ));
     }
@@ -543,7 +554,7 @@ void _insertAtPositionInPages<A, Item>({
     return;
   }
 
-  final lastLoadedPage = sortedPages.last;
+  final lastLoadedPage = sortedPages.last.page;
   final lastPageKey = sortKeyFromItem(lastLoadedPage.value.page.last);
   final isAfterLastPage = asc
       ? compareValues(insertedKey, lastPageKey) >= 0
@@ -564,12 +575,14 @@ void _insertAtPositionInPages<A, Item>({
   // Insert into the page before the first one starting after the item.
   final successorPageIndex = sortedPages.indexWhere(
     (p) => asc
-        ? compareValues(sortKeyFromItem(p.value.page[0]), insertedKey) > 0
-        : compareValues(sortKeyFromItem(p.value.page[0]), insertedKey) < 0,
+        ? compareValues(p.firstKey, insertedKey) > 0
+        : compareValues(p.firstKey, insertedKey) < 0,
   );
   final pageToUpdate = successorPageIndex == -1
-      ? sortedPages.last
-      : (successorPageIndex == 0 ? null : sortedPages[successorPageIndex - 1]);
+      ? sortedPages.last.page
+      : (successorPageIndex == 0
+            ? null
+            : sortedPages[successorPageIndex - 1].page);
   if (pageToUpdate == null) {
     // no pages, so don't update until they load
     return;

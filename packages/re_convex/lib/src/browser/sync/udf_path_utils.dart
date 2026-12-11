@@ -5,20 +5,18 @@ import 'package:re_convex/src/values/value.dart';
 
 /// Adds `:default` to a bare module path and strips a `.js` extension.
 String canonicalizeUdfPath(String udfPath) {
-  final pieces = udfPath.split(':');
-  String moduleName;
-  String functionName;
-  if (pieces.length == 1) {
-    moduleName = pieces[0];
-    functionName = 'default';
-  } else {
-    moduleName = pieces.sublist(0, pieces.length - 1).join(':');
-    functionName = pieces[pieces.length - 1];
+  final colonIndex = udfPath.lastIndexOf(':');
+  if (colonIndex == -1) {
+    final moduleName = udfPath.endsWith('.js')
+        ? udfPath.substring(0, udfPath.length - 3)
+        : udfPath;
+    return '$moduleName:default';
   }
-  if (moduleName.endsWith('.js')) {
-    moduleName = moduleName.substring(0, moduleName.length - 3);
+  if (colonIndex >= 3 && udfPath.startsWith('.js', colonIndex - 3)) {
+    return '${udfPath.substring(0, colonIndex - 3)}'
+        '${udfPath.substring(colonIndex)}';
   }
-  return '$moduleName:$functionName';
+  return udfPath;
 }
 
 /// A string representing the name and arguments of a query.
@@ -57,5 +55,8 @@ PaginatedQueryToken serializePaginatedPathAndArgs(
 );
 
 /// Whether [token] came from [serializePaginatedPathAndArgs].
-bool serializedQueryTokenIsPaginated(QueryToken token) =>
-    (jsonDecode(token) as Map<String, Object?>)['type'] == 'paginated';
+bool serializedQueryTokenIsPaginated(QueryToken token) {
+  if (token.startsWith('{"type":"paginated",')) return true;
+  if (token.startsWith('{"udfPath":')) return false;
+  return (jsonDecode(token) as Map<String, Object?>)['type'] == 'paginated';
+}

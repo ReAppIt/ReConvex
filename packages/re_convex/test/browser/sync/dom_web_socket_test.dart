@@ -32,7 +32,7 @@ void main() {
     await connections.close();
   });
 
-  Uri uri() => Uri.parse('ws://127.0.0.1:${server.port}/api/1.46.0/sync');
+  Uri uri() => Uri.parse('ws://127.0.0.1:${server.port}/api/1.51.2/sync');
 
   ({DomWebSocket ws, List<String> events, Future<void> closed}) open() {
     final events = <String>[];

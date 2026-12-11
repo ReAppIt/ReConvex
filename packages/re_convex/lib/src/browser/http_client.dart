@@ -1,5 +1,6 @@
 // Ported from convex/src/browser/http_client.ts (Apache-2.0); modified for Dart.
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 
 import 'package:dio/dio.dart';
@@ -45,7 +46,8 @@ class ConvexHttpClient {
     Dio? dio,
   }) : _address = address,
        _logger = logger ?? instantiateDefaultLogger(verbose: false),
-       _dio = dio ?? Dio() {
+       _dio = dio ?? Dio(),
+       _ownsDio = dio == null {
     throwIfWeb();
     if (!skipConvexDeploymentUrlCheck) {
       validateDeploymentUrl(address);
@@ -58,12 +60,20 @@ class ConvexHttpClient {
   final String _address;
   final ConvexLogger _logger;
   final Dio _dio;
+  final bool _ownsDio;
   String? _auth;
   String? _adminAuth;
   Future<String>? _encodedTsPromise;
   bool _debug = true;
-  final List<_QueuedMutation> _mutationQueue = [];
+  final Queue<_QueuedMutation> _mutationQueue = Queue<_QueuedMutation>();
   bool _isProcessingQueue = false;
+
+  /// Closes the underlying HTTP client if this client created it.
+  void close() {
+    if (_ownsDio) {
+      _dio.close();
+    }
+  }
 
   /// The URL of the deployment's HTTP API.
   String backendUrl() => '$_address/api';
@@ -123,7 +133,23 @@ class ConvexHttpClient {
     );
   }
 
-  Future<String> _getTimestamp() => _encodedTsPromise ??= _getTimestampInner();
+  Future<String> _getTimestamp() {
+    final existing = _encodedTsPromise;
+    if (existing != null) return existing;
+    final pending = _getTimestampInner();
+    _encodedTsPromise = pending;
+    unawaited(
+      pending.then<void>(
+        (_) {},
+        onError: (Object _) {
+          if (identical(_encodedTsPromise, pending)) {
+            _encodedTsPromise = null;
+          }
+        },
+      ),
+    );
+    return pending;
+  }
 
   Future<String> _getTimestampInner() async {
     final response = await _post('$_address/api/query_ts', null);
@@ -187,7 +213,7 @@ class ConvexHttpClient {
 
     _isProcessingQueue = true;
     while (_mutationQueue.isNotEmpty) {
-      final queued = _mutationQueue.removeAt(0);
+      final queued = _mutationQueue.removeFirst();
       try {
         final result = await _mutationInner(queued.name, queued.args);
         queued.completer.complete(result);
@@ -296,10 +322,17 @@ class ConvexHttpClient {
     }
     final respJSON = jsonDecode(response.text) as Map<String, Object?>;
     if (_debug) {
-      for (final line
-          in (respJSON['logLines'] as List<Object?>? ?? const [])
-              .cast<String>()) {
-        logForFunction(_logger, LogLevel.info, udfType, name, line);
+      final logLines = respJSON['logLines'];
+      if (logLines is List<Object?> && logLines.isNotEmpty) {
+        for (final line in logLines) {
+          logForFunction(
+            _logger,
+            LogLevel.info,
+            udfType,
+            name,
+            line! as String,
+          );
+        }
       }
     }
     switch (respJSON['status']) {

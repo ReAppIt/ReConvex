@@ -35,7 +35,6 @@ final class _LocalPaginatedQuery {
   final List<_QueryPageKey> pageKeys = [];
   final Map<_QueryPageKey, _PageQuery> pageKeyToQuery = {};
   final Map<_QueryPageKey, (_QueryPageKey, _QueryPageKey)> ongoingSplits = {};
-  bool skip = false;
   // Gives separate uses of the query separate identities.
   final int id;
 }
@@ -93,7 +92,7 @@ class PaginatedQueryClient {
   final void Function(ExtendedTransition transition) _onTransition;
   final Map<PaginatedQueryToken, _LocalPaginatedQuery> _paginatedQuerySet = {};
   // A real transition timestamp, for synthetic transitions.
-  final TS _lastTransitionTs = Long.fromNumber(0);
+  TS _lastTransitionTs = Long.fromNumber(0);
 
   /// Subscribes to the paginated query [name] with [args] (without
   /// `paginationOpts`).
@@ -113,7 +112,12 @@ class PaginatedQueryClient {
       id: id,
     );
 
-    void unsubscribe() => _removePaginatedQuerySubscriber(token);
+    var unsubscribed = false;
+    void unsubscribe() {
+      if (unsubscribed) return;
+      unsubscribed = true;
+      _removePaginatedQuerySubscriber(token);
+    }
 
     final existingEntry = _paginatedQuerySet[token];
     if (existingEntry != null) {
@@ -210,28 +214,30 @@ class PaginatedQueryClient {
   }
 
   void _onBaseTransition(Transition transition) {
-    final changedBaseTokens = [
-      for (final query in transition.queries) query.token,
-    ];
-    final changed = _queriesContainingTokens(changedBaseTokens);
-
+    _lastTransitionTs = transition.timestamp;
     var paginatedQueries =
-        <
+        const <
           ({PaginatedQueryToken token, PaginatedQueryModification modification})
         >[];
 
-    if (changed.isNotEmpty) {
-      _processPaginatedQuerySplits(changed, _client.localQueryResultByToken);
+    if (_paginatedQuerySet.isNotEmpty && transition.queries.isNotEmpty) {
+      final changed = _queriesContainingTokens([
+        for (final query in transition.queries) query.token,
+      ]);
 
-      paginatedQueries = [
-        for (final token in changed)
-          (
-            token: token,
-            modification: UpdatedPaginatedQueryModification(
-              localQueryResultByToken(token),
+      if (changed.isNotEmpty) {
+        _processPaginatedQuerySplits(changed, _safeLocalQueryResultByToken);
+
+        paginatedQueries = [
+          for (final token in changed)
+            (
+              token: token,
+              modification: UpdatedPaginatedQueryModification(
+                _safePaginatedQueryResultByToken(token),
+              ),
             ),
-          ),
-      ];
+        ];
+      }
     }
 
     _onTransition(
@@ -286,22 +292,21 @@ class PaginatedQueryClient {
   List<PaginatedQueryToken> _queriesContainingTokens(
     List<QueryToken> queryTokens,
   ) {
-    if (queryTokens.isEmpty) {
-      return [];
+    if (_paginatedQuerySet.isEmpty || queryTokens.isEmpty) {
+      return const [];
     }
 
     final changed = <PaginatedQueryToken>[];
     final queryTokenSet = queryTokens.toSet();
 
-    for (final MapEntry(key: paginatedToken, value: paginatedQuery)
-        in _paginatedQuerySet.entries) {
-      for (final pageToken in _allQueryTokens(paginatedQuery)) {
-        if (queryTokenSet.contains(pageToken)) {
+    _paginatedQuerySet.forEach((paginatedToken, paginatedQuery) {
+      for (final sub in paginatedQuery.pageKeyToQuery.values) {
+        if (queryTokenSet.contains(sub.queryToken)) {
           changed.add(paginatedToken);
           break;
         }
       }
-    }
+    });
 
     return changed;
   }
@@ -502,10 +507,6 @@ class PaginatedQueryClient {
       paginatedQuery.pageKeyToQuery[pageKey]!.queryToken,
   ];
 
-  List<QueryToken> _allQueryTokens(_LocalPaginatedQuery paginatedQuery) => [
-    for (final sub in paginatedQuery.pageKeyToQuery.values) sub.queryToken,
-  ];
-
   QueryToken _queryTokenForLastPageOfPaginatedQuery(PaginatedQueryToken token) {
     final paginatedQuery = _mustGetPaginatedQuery(token);
     if (paginatedQuery.pageKeys.isEmpty) {
@@ -513,6 +514,24 @@ class PaginatedQueryClient {
     }
     final lastPageKey = paginatedQuery.pageKeys.last;
     return paginatedQuery.pageKeyToQuery[lastPageKey]!.queryToken;
+  }
+
+  ({Value value})? _safeLocalQueryResultByToken(QueryToken token) {
+    try {
+      return _client.localQueryResultByToken(token);
+    } on Object catch (_) {
+      return null;
+    }
+  }
+
+  PaginatedQueryResult<Value>? _safePaginatedQueryResultByToken(
+    PaginatedQueryToken token,
+  ) {
+    try {
+      return localQueryResultByToken(token);
+    } on Object catch (_) {
+      return null;
+    }
   }
 
   _LocalPaginatedQuery _mustGetPaginatedQuery(PaginatedQueryToken token) {

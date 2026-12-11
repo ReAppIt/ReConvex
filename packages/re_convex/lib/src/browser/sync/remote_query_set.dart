@@ -38,34 +38,40 @@ class RemoteQuerySet {
     for (final modification in transition.modifications) {
       switch (modification.type) {
         case 'QueryUpdated':
-          final queryPath = _queryPath(modification.queryId);
-          if (queryPath != null) {
-            for (final line in modification.logLines) {
-              logForFunction(
-                _logger,
-                LogLevel.info,
-                UdfType.query,
-                queryPath,
-                line,
-              );
+          final logLines = modification.logLines;
+          if (logLines.isNotEmpty) {
+            final queryPath = _queryPath(modification.queryId);
+            if (queryPath != null) {
+              for (final line in logLines) {
+                logForFunction(
+                  _logger,
+                  LogLevel.info,
+                  UdfType.query,
+                  queryPath,
+                  line,
+                );
+              }
             }
           }
           final value = jsonToConvex(modification.value);
           _remoteQuerySet[modification.queryId] = FunctionSuccess(
             value: value,
-            logLines: modification.logLines,
+            logLines: logLines,
           );
         case 'QueryFailed':
-          final queryPath = _queryPath(modification.queryId);
-          if (queryPath != null) {
-            for (final line in modification.logLines) {
-              logForFunction(
-                _logger,
-                LogLevel.info,
-                UdfType.query,
-                queryPath,
-                line,
-              );
+          final logLines = modification.logLines;
+          if (logLines.isNotEmpty) {
+            final queryPath = _queryPath(modification.queryId);
+            if (queryPath != null) {
+              for (final line in logLines) {
+                logForFunction(
+                  _logger,
+                  LogLevel.info,
+                  UdfType.query,
+                  queryPath,
+                  line,
+                );
+              }
             }
           }
           _remoteQuerySet[modification.queryId] = FunctionFailure(
@@ -73,7 +79,7 @@ class RemoteQuerySet {
             errorData: modification.hasErrorData
                 ? (value: jsonToConvex(modification.errorData))
                 : null,
-            logLines: modification.logLines,
+            logLines: logLines,
           );
         case 'QueryRemoved':
           _remoteQuerySet.remove(modification.queryId);

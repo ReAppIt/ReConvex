@@ -1,4 +1,5 @@
 // Replaces convex/src/vendor/long.ts (a Long.js subset) with a Dart int.
+import 'dart:typed_data';
 
 /// An unsigned 64-bit integer, kept in the 64 bits of a Dart [int].
 final class Long {
@@ -28,9 +29,13 @@ final class Long {
   final int _bits;
 
   /// The 8 little-endian bytes of this value.
-  List<int> toBytesLE() => [
-    for (var i = 0; i < 8; i++) (_bits >> (8 * i)) & 0xff,
-  ];
+  Uint8List toBytesLE() {
+    final out = Uint8List(8);
+    for (var i = 0; i < 8; i++) {
+      out[i] = (_bits >> (8 * i)) & 0xff;
+    }
+    return out;
+  }
 
   /// Whether both values are equal.
   bool equals(Long other) => _bits == other._bits;

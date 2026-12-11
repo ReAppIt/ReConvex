@@ -53,7 +53,7 @@ class _SubscriptionHookState<T> extends HookState<T, _SubscriptionHook<T>> {
         return;
       }
       final value = getCurrentValue();
-      if (identical(value, _value)) {
+      if (value == _value) {
         return;
       }
       setState(() => _value = value);

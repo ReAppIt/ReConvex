@@ -37,6 +37,7 @@ String apiCodegen(List<FunctionSpec> functions, String apiName) {
   final decoders = <String>[];
   final apiClass = '_\$${pascal(apiName)}';
   final usedClassNames = <String>{};
+  final usedDecoderNames = <String>{};
 
   String emitNode(_Node node, List<String> path) {
     var className = '$apiClass${path.map(pascal).join()}';
@@ -101,7 +102,11 @@ String apiCodegen(List<FunctionSpec> functions, String apiName) {
       if (returns.castable) {
         decode = '';
       } else {
-        final decoder = '_\$decode${prefix}Result';
+        final baseDecoder = '_\$decode${prefix}Result';
+        var decoder = baseDecoder;
+        for (var i = 2; !usedDecoderNames.add(decoder); i++) {
+          decoder = '$baseDecoder$i';
+        }
         decoders.add(
           '${returns.code} $decoder(Object? value) => '
           '${returns.decode('value')};',

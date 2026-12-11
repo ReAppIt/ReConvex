@@ -109,8 +109,12 @@ class RequestManager {
     final udfType = requestInfo.isMutation ? UdfType.mutation : UdfType.action;
     final udfPath = requestInfo.udfPath;
     final success = response.json['success'] == true;
-    final logLines = (response.json['logLines'] as List<Object?>? ?? const [])
-        .cast<String>();
+    final rawLogLines = response.json['logLines'];
+    final logLines = rawLogLines is List<Object?> && rawLogLines.isNotEmpty
+        ? (rawLogLines is List<String>
+              ? rawLogLines
+              : rawLogLines.cast<String>())
+        : const <String>[];
 
     for (final line in logLines) {
       logForFunction(_logger, LogLevel.info, udfType, udfPath, line);
@@ -163,6 +167,9 @@ class RequestManager {
 
   /// Removes and returns the requests completed at or before [ts].
   Map<RequestId, FunctionResult> removeCompleted(Long ts) {
+    if (_inflightRequests.isEmpty) {
+      return const {};
+    }
     final completeRequests = <RequestId, FunctionResult>{};
     for (final MapEntry(key: requestId, value: requestInfo)
         in _inflightRequests.entries.toList()) {

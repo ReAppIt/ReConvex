@@ -27,8 +27,17 @@ abstract final class Base64 {
 
   /// Decodes [b64], whose length must be a multiple of 4.
   static Uint8List toByteArray(String b64) {
-    _getLens(b64);
-    return base64.decode(b64.replaceAll('-', '+').replaceAll('_', '/'));
+    if (b64.length % 4 > 0) {
+      throw const FormatException(
+        'Invalid string. Length must be a multiple of 4',
+      );
+    }
+    try {
+      return base64.decode(b64);
+    } on FormatException {
+      if (!b64.contains('-') && !b64.contains('_')) rethrow;
+      return base64.decode(b64.replaceAll('-', '+').replaceAll('_', '/'));
+    }
   }
 
   /// Encodes [uint8] with the standard alphabet and padding.

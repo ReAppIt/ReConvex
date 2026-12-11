@@ -35,6 +35,7 @@ class DomWebSocket {
 
   _ReadyState _readyState = _ReadyState.connecting;
   WebSocket? _ws;
+  StreamSubscription<WebSocketEvent>? _eventsSubscription;
   Timer? _closeTimer;
 
   Future<void> _connect(Uri uri, WebSocketConstructor connect) async {
@@ -55,9 +56,11 @@ class DomWebSocket {
       return;
     }
     _readyState = _ReadyState.open;
-    ws.events.listen(
+    _eventsSubscription = ws.events.listen(
       _onEvent,
-      onError: (Object error) => onerror?.call(error),
+      onError: (Object error) {
+        if (_readyState != _ReadyState.closed) onerror?.call(error);
+      },
       onDone: () =>
           _fireClose(_readyState == _ReadyState.closing ? 1005 : 1006, ''),
     );
@@ -123,6 +126,9 @@ class DomWebSocket {
     if (_readyState == _ReadyState.closed) return;
     _readyState = _ReadyState.closed;
     _closeTimer?.cancel();
+    _closeTimer = null;
+    unawaited(_eventsSubscription?.cancel());
+    _eventsSubscription = null;
     onclose?.call(code, reason);
   }
 }

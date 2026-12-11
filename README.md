@@ -3,7 +3,7 @@
 > [!NOTE]
 > **AI-written, human-reviewed.** Every line of these packages was written by
 > AI (Claude, by Anthropic) as a port of the official
-> [`convex`](https://github.com/get-convex/convex-js/tree/npm/1.46.0) client,
+> [`convex`](https://github.com/get-convex/convex-js/tree/npm/1.51.2) client,
 > and the port has been fully reviewed by a human. It is not affiliated with
 > Convex.
 

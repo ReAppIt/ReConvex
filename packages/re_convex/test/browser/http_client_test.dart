@@ -188,7 +188,7 @@ void main() {
     );
     final request = adapter.requests.single;
     expect(request.options.uri.toString(), 'http://test/api/query');
-    expect(request.options.headers['Convex-Client'], 'npm-1.46.0');
+    expect(request.options.headers['Convex-Client'], 'npm-1.51.2');
     expect(request.options.headers['Authorization'], 'Bearer jwt');
     expect(_body(request.body), {
       'path': 'messages:list',
@@ -238,5 +238,25 @@ void main() {
       ['/api/query_ts', '/api/query_at_ts', '/api/query_at_ts'],
     );
     expect(_body(adapter.requests[1].body)['ts'], 'AAAAAAAAAAA=');
+  });
+
+  test('consistentQuery retries timestamp fetch after a failure', () async {
+    var tsAttempts = 0;
+    final adapter = FakeHttpAdapter((options, body) async {
+      if (options.uri.path == '/api/query_ts') {
+        tsAttempts++;
+        if (tsAttempts == 1) {
+          return jsonResponse({'error': 'boom'}, status: 500);
+        }
+        return jsonResponse({'ts': 'AAAAAAAAAAA='});
+      }
+      return jsonResponse({'status': 'success', 'value': 'ok'});
+    });
+    final client = ConvexHttpClient('http://test', dio: fakeDio(adapter));
+    final query =
+        makeFunctionReference<QueryType, Map<String, Object?>, String>('a:b');
+    await expectLater(client.consistentQuery(query, noArgs), throwsException);
+    expect(await client.consistentQuery(query, noArgs), 'ok');
+    expect(tsAttempts, 2);
   });
 }

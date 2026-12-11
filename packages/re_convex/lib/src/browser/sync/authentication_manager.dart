@@ -471,15 +471,18 @@ class AuthenticationManager {
   }
 
   void _setAuthState(_AuthState newAuth) {
-    final authStateForLog = newAuth is _WaitingForServerConfirmationOfFreshToken
-        ? {
-            'hadAuth': newAuth.hadAuth,
-            'state': newAuth.state,
-            'token':
-                '...${newAuth.token.substring(max(0, newAuth.token.length - 7))}',
-          }
-        : {'state': newAuth.state};
-    _logVerbose('setting auth state to ${jsonEncode(authStateForLog)}');
+    if (isVerboseLogging(_logger)) {
+      final authStateForLog =
+          newAuth is _WaitingForServerConfirmationOfFreshToken
+          ? {
+              'hadAuth': newAuth.hadAuth,
+              'state': newAuth.state,
+              'token':
+                  '...${newAuth.token.substring(max(0, newAuth.token.length - 7))}',
+            }
+          : {'state': newAuth.state};
+      _logVerbose('setting auth state to ${jsonEncode(authStateForLog)}');
+    }
     switch (newAuth) {
       case _WaitingForScheduledRefetch():
       case _NotRefetching():

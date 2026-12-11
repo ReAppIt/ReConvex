@@ -88,6 +88,39 @@ typedef _EffectDeps = ({
   AuthTokenFetcher fetchAccessToken,
 });
 
+final class _AuthStateNotifier extends ChangeNotifier
+    implements ValueListenable<ConvexAuthState> {
+  _AuthStateNotifier(this._value);
+
+  ConvexAuthState _value;
+
+  @override
+  ConvexAuthState get value => _value;
+
+  set value(ConvexAuthState next) {
+    if (_value == next) return;
+    _value = next;
+    notifyListeners();
+  }
+
+  void setSilent(ConvexAuthState next) {
+    _value = next;
+  }
+}
+
+final class _BuildProvider implements ValueListenable<ConvexAuthProviderState> {
+  _BuildProvider(this.value);
+
+  @override
+  ConvexAuthProviderState value;
+
+  @override
+  void addListener(VoidCallback listener) {}
+
+  @override
+  void removeListener(VoidCallback listener) {}
+}
+
 /// The state and effects of [ConvexProviderWithAuth] without widgets: it
 /// authenticates [client] while [auth] has a user and publishes [state].
 class ConvexAuthController {
@@ -99,7 +132,7 @@ class ConvexAuthController {
     void Function(VoidCallback effects)? scheduleEffects,
   }) : _scheduleEffects = scheduleEffects ?? _runNow {
     auth.addListener(_render);
-    _render();
+    _render(notify: false);
   }
 
   static void _runNow(VoidCallback effects) => effects();
@@ -111,7 +144,7 @@ class ConvexAuthController {
   final ValueListenable<ConvexAuthProviderState> auth;
 
   final void Function(VoidCallback effects) _scheduleEffects;
-  final ValueNotifier<ConvexAuthState> _state = ValueNotifier<ConvexAuthState>(
+  final _AuthStateNotifier _state = _AuthStateNotifier(
     const ConvexAuthState(
       isLoading: true,
       isAuthenticated: false,
@@ -137,7 +170,7 @@ class ConvexAuthController {
         deps.fetchAccessToken != provider.fetchAccessToken;
   }
 
-  void _render() {
+  void _render({bool notify = true}) {
     if (_disposed) return;
     final provider = auth.value;
     // A provider back to loading goes to loading, not through signed out.
@@ -153,15 +186,23 @@ class ConvexAuthController {
     }
     final isAuthenticated =
         provider.isAuthenticated && (_isConvexAuthenticated ?? false);
-    _state.value = ConvexAuthState(
+    final nextState = ConvexAuthState(
       isLoading: _isConvexAuthenticated == null,
       isAuthenticated: isAuthenticated,
       isRefreshing: _isRefreshing && isAuthenticated,
     );
+    if (notify) {
+      _state.value = nextState;
+    } else {
+      _state.setSilent(nextState);
+    }
     if (_effectsScheduled || !_depsChanged(provider)) return;
     _effectsScheduled = true;
     _scheduleEffects(_runEffects);
   }
+
+  // Updates state silently during widget build without triggering markNeedsBuild.
+  void _syncFromBuild() => _render(notify: false);
 
   void _runEffects() {
     _effectsScheduled = false;
@@ -255,8 +296,7 @@ class ConvexProviderWithAuth extends HookWidget {
   @override
   Widget build(BuildContext context) {
     final provider = useAuth();
-    final auth = useMemoized(() => ValueNotifier(provider));
-    useEffect(() => auth.dispose, [auth]);
+    final auth = useMemoized(() => _BuildProvider(provider));
     auth.value = provider;
     final client = this.client;
     final controller = useMemoized(
@@ -268,8 +308,10 @@ class ConvexProviderWithAuth extends HookWidget {
       [client],
     );
     useEffect(() => controller.dispose, [controller]);
+    controller._syncFromBuild();
+    useListenable(controller.state);
     return _ConvexAuthScope(
-      notifier: controller.state,
+      state: controller.state.value,
       child: client is ConvexReactClient
           ? ConvexProvider(client: client, child: child)
           : child,
@@ -277,9 +319,14 @@ class ConvexProviderWithAuth extends HookWidget {
   }
 }
 
-class _ConvexAuthScope
-    extends InheritedNotifier<ValueListenable<ConvexAuthState>> {
-  const _ConvexAuthScope({required super.notifier, required super.child});
+class _ConvexAuthScope extends InheritedWidget {
+  const _ConvexAuthScope({required this.state, required super.child});
+
+  final ConvexAuthState state;
+
+  @override
+  bool updateShouldNotify(_ConvexAuthScope oldWidget) =>
+      state != oldWidget.state;
 }
 
 /// The [ConvexAuthState] of the nearest [ConvexProviderWithAuth],
@@ -293,5 +340,5 @@ ConvexAuthState useConvexAuth() {
       'widget may be missing.',
     );
   }
-  return scope.notifier!.value;
+  return scope.state;
 }

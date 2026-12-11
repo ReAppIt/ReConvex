@@ -3,7 +3,7 @@
 > [!NOTE]
 > **AI-written, human-reviewed.** Every line of this package was written by AI
 > (Claude, by Anthropic), porting the code generation of the official
-> [`convex`](https://github.com/get-convex/convex-js/tree/npm/1.46.0) CLI to
+> [`convex`](https://github.com/get-convex/convex-js/tree/npm/1.51.2) CLI to
 > Dart, and has been fully reviewed by a human. It is not affiliated with
 > Convex.
 
@@ -82,6 +82,7 @@ nothing. Each has a constructor with named parameters, a getter per field and
 | `v.number()` | `double` |
 | `v.int64()` | `int` |
 | `v.boolean()`, `v.string()`, `v.bytes()` | `bool`, `String`, `Uint8List` |
+| `v.function(...)` | `String` |
 | `v.null()`, `v.any()` | `Null`, `Object?` |
 | `v.id("users")` | `UsersId`, an extension type over `String` |
 | `v.array(T)`, `v.record(K, V)` | `List<T>`, `Map<K, V>` |

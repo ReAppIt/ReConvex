@@ -15,6 +15,6 @@ void main() {
   });
 
   test('version is the ported convex release', () {
-    expect(version, '1.46.0');
+    expect(version, '1.51.2');
   });
 }

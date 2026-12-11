@@ -5,15 +5,19 @@ import 'package:re_convex_generator/src/validator_json.dart';
 
 /// Type names the generated code can't redeclare.
 const Set<String> _takenTypeNames = {
+  'ActionType',
   'Api',
   'FunctionReference',
   'GenericId',
   'List',
   'Map',
+  'MapEntry',
+  'MutationType',
   'Null',
   'Object',
   'PaginationOptions',
   'PaginationResult',
+  'QueryType',
   'String',
   'Uint8List',
   'bool',
@@ -153,6 +157,8 @@ class TypeMapper {
     NumberValidator() => const NamedType('double'),
     // Clients only see committed values, which are int64s.
     BigIntValidator() || CommitTsValidator() => const NamedType('int'),
+    // Function handles serialize as strings at runtime.
+    FunctionValidator() => const NamedType('String'),
     BooleanValidator() => const NamedType('bool'),
     StringValidator() => const NamedType('String'),
     BytesValidator() => const NamedType('Uint8List'),
@@ -200,7 +206,7 @@ class TypeMapper {
     final pagination = _paginationItem(object);
     if (pagination != null) {
       final item = map(pagination, '${context}Item');
-      return NamedType('PaginationResult<${item.code}>');
+      return PaginationResultType(item);
     }
     final existing = _objectNamesByKey[object.key];
     if (existing != null) return NamedType(existing);
@@ -413,7 +419,7 @@ class TypeMapper {
     NumberValidator() => 'double',
     BigIntValidator() || CommitTsValidator() => 'int',
     BooleanValidator() => 'bool',
-    StringValidator() => 'String',
+    StringValidator() || FunctionValidator() => 'String',
     BytesValidator() => 'Uint8List',
     IdValidator(:final tableName) => idType(tableName),
     LiteralValidator(:final value) => _literalType(value).code,
@@ -485,12 +491,12 @@ class TypeMapper {
   ) {
     final name = reserveName(context);
     final field = stringLiteral(union.field);
+    final discriminatorGetter = fieldName(union.field);
+    final usedGetters = <String>{discriminatorGetter};
     final buffer = StringBuffer()
       ..writeln('extension type $name.fromValue(Map<String, Object?> json) {')
       ..writeln('  /// The `${union.field}` that tells the variants apart.')
-      ..writeln(
-        '  String get ${fieldName(union.field)} => json[$field] as String;',
-      );
+      ..writeln('  String get $discriminatorGetter => json[$field] as String;');
     final declarationIndex = declarations.length;
     for (final MapEntry(key: tag, value: object) in union.variants.entries) {
       final variant =
@@ -500,11 +506,15 @@ class TypeMapper {
             reserveName(_preferredNames[object.key] ?? '$name${pascal(tag)}'),
             implementsName: name,
           );
+      var asGetter = 'as${pascal(tag)}';
+      while (!usedGetters.add(asGetter)) {
+        asGetter = '\$$asGetter';
+      }
       buffer
         ..writeln()
         ..writeln('  /// This value as a `$tag` variant, or `null`.')
         ..writeln(
-          '  $variant? get as${pascal(tag)} => json[$field] == '
+          '  $variant? get $asGetter => json[$field] == '
           '${stringLiteral(tag)} ? $variant.fromValue(json) : null;',
         );
     }

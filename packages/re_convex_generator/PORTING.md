@@ -8,7 +8,7 @@ modules, so it ports the parts of the codegen that work from validators.
 
 | Project | Version | Source |
 |---|---|---|
-| `convex` | 1.46.0 | [`src`](https://github.com/get-convex/convex-js/tree/npm/1.46.0/src) |
+| `convex` | 1.51.2 | [`src`](https://github.com/get-convex/convex-js/tree/npm/1.51.2/src) |
 
 ## File map
 
@@ -49,6 +49,8 @@ which have no Dart counterpart.
   `T | null | undefined`.
 - **`paginationOpts`** is optional in argument constructors, as
   `usePaginatedQuery` fills it in.
+- **`v.function(...)`** maps to `String`, as function handles are strings at
+  runtime and `FunctionHandle_future` is server-side.
 - **Names** follow Dart: modules and functions are lowerCamelCase getters,
   reserved words take a `_` suffix (`default_`, `new_`), and `_id` and
   `_creationTime` are `id` and `creationTime`.
@@ -56,7 +58,7 @@ which have no Dart counterpart.
 ## Updating to a new upstream release
 
 1. Diff `cli/lib/functionSpec.ts`, `cli/codegen_templates/` and
-   `ValidatorJSON` in `values/validators.ts` between `npm/1.46.0` and the new
+   `ValidatorJSON` in `values/validators.ts` between `npm/1.51.2` and the new
    tag.
 2. Apply the same change to the matching Dart file and test, then regenerate
    the example with `dart run build_runner build`.
