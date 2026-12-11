@@ -1,11 +1,13 @@
 // Ported from convex/src/browser/sync/web_socket_manager.ts (Apache-2.0); modified for Dart.
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:math';
 
 import 'package:clock/clock.dart';
 import 'package:re_convex/src/browser/logging.dart';
 import 'package:re_convex/src/browser/sync/dom_web_socket.dart';
+import 'package:re_convex/src/browser/sync/message_decoder.dart';
 import 'package:re_convex/src/browser/sync/protocol.dart';
 
 const int _closeNormal = 1000;
@@ -80,6 +82,24 @@ typedef ReconnectMetadata = ({
 /// What `onMessage` reports back.
 typedef OnMessageResponse = ({bool hasSyncedPastLastReconnect});
 
+sealed class _PendingInbound {
+  const _PendingInbound(this.generation);
+
+  final int generation;
+}
+
+final class _PendingRawMessage extends _PendingInbound {
+  const _PendingRawMessage(super.generation, this.data);
+
+  final String data;
+}
+
+final class _PendingAssembledTransition extends _PendingInbound {
+  const _PendingAssembledTransition(super.generation, this.fullJson);
+
+  final String fullJson;
+}
+
 const Map<String, Duration> _serverDisconnectErrors = {
   // A known error, e.g. during a restart or push
   'InternalServerError': Duration(milliseconds: 1000),
@@ -120,7 +140,11 @@ class WebSocketManager {
     this._uri, {
     required void Function(ReconnectMetadata reconnectMetadata) onOpen,
     required void Function() onResume,
-    required OnMessageResponse Function(ServerMessage message) onMessage,
+    required OnMessageResponse Function(
+      ServerMessage message, {
+      required bool valuesDecoded,
+    })
+    onMessage,
     required WebSocketConstructor webSocketConstructor,
     required ConvexLogger logger,
     required void Function() markConnectionStateDirty,
@@ -146,7 +170,11 @@ class WebSocketManager {
   final Uri _uri;
   final void Function(ReconnectMetadata reconnectMetadata) _onOpen;
   final void Function() _onResume;
-  final OnMessageResponse Function(ServerMessage message) _onMessage;
+  final OnMessageResponse Function(
+    ServerMessage message, {
+    required bool valuesDecoded,
+  })
+  _onMessage;
   final WebSocketConstructor _webSocketConstructor;
   final ConvexLogger _logger;
   final void Function() _markConnectionStateDirty;
@@ -171,6 +199,11 @@ class WebSocketManager {
   })?
   _transitionChunkBuffer;
 
+  int _socketGeneration = 0;
+  final Queue<_PendingInbound> _inboundQueue = Queue<_PendingInbound>();
+  bool _drainingInbound = false;
+  MessageDecodeWorker? _decodeWorker;
+
   /// Upon HTTPS/WSS failure, the first jittered backoff duration.
   static const Duration _defaultInitialBackoff = Duration(milliseconds: 1000);
 
@@ -182,11 +215,13 @@ class WebSocketManager {
 
   /// Sync protocol Pings arrive every 15s without other messages, but one
   /// large Transition can hog the line, so this threshold is higher.
+  static const int _serverInactivityThresholdMs = 60000;
   static const Duration _serverInactivityThreshold = Duration(
-    milliseconds: 60000,
+    milliseconds: _serverInactivityThresholdMs,
   );
 
   Timer? _reconnectDueToServerInactivityTimeout;
+  int _lastServerActivityMs = 0;
 
   ({Timer timer, int scheduledAt, double backoffMs})? _scheduledReconnect;
 
@@ -205,9 +240,11 @@ class WebSocketManager {
 
   void _setSocketState(_Socket state) {
     _socket = state;
-    _logVerbose(
-      'socket state changed: ${_socket.state}, paused: ${_pausedOf(_socket)}',
-    );
+    if (isVerboseLogging(_logger)) {
+      _logVerbose(
+        'socket state changed: ${_socket.state}, paused: ${_pausedOf(_socket)}',
+      );
+    }
     _markConnectionStateDirty();
   }
 
@@ -241,7 +278,7 @@ class WebSocketManager {
     }
   }
 
-  Transition? _assembleTransition(TransitionChunk chunk) {
+  String? _bufferTransitionChunk(TransitionChunk chunk) {
     final buffer = _transitionChunkBuffer;
     if (chunk.partNumber < 0 ||
         chunk.partNumber >= chunk.totalParts ||
@@ -276,14 +313,7 @@ class WebSocketManager {
     if (nextPartsReceived == chunk.totalParts) {
       final fullJson = current.buffer.toString();
       _transitionChunkBuffer = null;
-
-      final transition = parseServerMessage(jsonDecode(fullJson) as JsonMap);
-      if (transition.type != 'Transition') {
-        throw FormatException(
-          'Expected Transition, got ${transition.type} after assembling chunks',
-        );
-      }
-      return Transition(transition.json);
+      return fullJson;
     }
     _transitionChunkBuffer = (
       buffer: current.buffer,
@@ -293,6 +323,197 @@ class WebSocketManager {
     );
 
     return null;
+  }
+
+  Future<DecodedWireMessage?> _decodeInWorker(String rawJson) {
+    final worker = _decodeWorker ??= MessageDecodeWorker();
+    return worker.decode(rawJson);
+  }
+
+  void _disposeDecodeWorker() {
+    _decodeWorker?.dispose();
+    _decodeWorker = null;
+  }
+
+  void _resetInboundPipeline() {
+    _socketGeneration++;
+    _inboundQueue.clear();
+    _transitionChunkBuffer = null;
+  }
+
+  void _deliverAssembledTransition(
+    JsonMap json, {
+    required int messageLength,
+    required bool valuesDecoded,
+  }) {
+    final serverMessage = parseServerMessage(json);
+    if (serverMessage.type != 'Transition') {
+      throw FormatException(
+        'Expected Transition, got ${serverMessage.type} after assembling '
+        'chunks',
+      );
+    }
+    if (isVerboseLogging(_logger)) {
+      _logVerbose('assembled full ws message of type ${serverMessage.type}');
+    }
+    _deliverServerMessage(
+      serverMessage,
+      messageLength: messageLength,
+      valuesDecoded: valuesDecoded,
+    );
+  }
+
+  void _deliverServerMessage(
+    WireServerMessage serverMessage, {
+    required int messageLength,
+    required bool valuesDecoded,
+  }) {
+    if (_transitionChunkBuffer != null) {
+      _transitionChunkBuffer = null;
+      _logger.log(
+        'Received unexpected ${serverMessage.type} while buffering '
+        'TransitionChunks',
+      );
+    }
+
+    if (serverMessage.type == 'Transition') {
+      _reportLargeTransition(
+        messageLength: messageLength,
+        transition: Transition(serverMessage.json),
+      );
+    }
+    final response = _onMessage(
+      ServerMessage(serverMessage.json),
+      valuesDecoded: valuesDecoded,
+    );
+    if (response.hasSyncedPastLastReconnect && _retries != 0) {
+      // Reset backoff to 0 once all outstanding requests are complete.
+      _retries = 0;
+      _markConnectionStateDirty();
+    }
+  }
+
+  void _processSyncWireMessage(String data, int generation) {
+    final serverMessage = parseServerMessage(jsonDecode(data) as JsonMap);
+    if (isVerboseLogging(_logger)) {
+      _logVerbose('received ws message with type ${serverMessage.type}');
+    }
+
+    // Ping's only purpose is to reset the server inactivity timer.
+    if (serverMessage.type == 'Ping') {
+      return;
+    }
+
+    // TransitionChunks never reach the main client logic.
+    if (serverMessage.type == 'TransitionChunk') {
+      final fullJson = _bufferTransitionChunk(
+        TransitionChunk(serverMessage.json),
+      );
+      if (fullJson == null) {
+        return;
+      }
+      if (fullJson.length >= MessageDecodeWorker.isolateThreshold) {
+        _inboundQueue.add(_PendingAssembledTransition(generation, fullJson));
+        unawaited(_drainInboundQueue());
+        return;
+      }
+      _deliverAssembledTransition(
+        jsonDecode(fullJson) as JsonMap,
+        messageLength: fullJson.length,
+        valuesDecoded: false,
+      );
+      return;
+    }
+
+    _deliverServerMessage(
+      serverMessage,
+      messageLength: data.length,
+      valuesDecoded: false,
+    );
+  }
+
+  Future<void> _drainInboundQueue() async {
+    if (_drainingInbound) return;
+    _drainingInbound = true;
+    try {
+      while (_inboundQueue.isNotEmpty) {
+        final item = _inboundQueue.removeFirst();
+        if (item.generation != _socketGeneration) {
+          continue;
+        }
+        switch (item) {
+          case _PendingRawMessage(:final data, :final generation):
+            final DecodedWireMessage decoded;
+            if (data.length >= MessageDecodeWorker.isolateThreshold) {
+              final offThread = await _decodeInWorker(data);
+              if (offThread == null || generation != _socketGeneration) {
+                continue;
+              }
+              decoded = offThread;
+            } else {
+              decoded = (
+                json: jsonDecode(data) as JsonMap,
+                valuesDecoded: false,
+              );
+            }
+            final serverMessage = parseServerMessage(decoded.json);
+            if (isVerboseLogging(_logger)) {
+              _logVerbose(
+                'received ws message with type ${serverMessage.type}',
+              );
+            }
+            if (serverMessage.type == 'Ping') {
+              continue;
+            }
+            if (serverMessage.type == 'TransitionChunk') {
+              final fullJson = _bufferTransitionChunk(
+                TransitionChunk(serverMessage.json),
+              );
+              if (fullJson == null) {
+                continue;
+              }
+              if (fullJson.length >= MessageDecodeWorker.isolateThreshold) {
+                final assembled = await _decodeInWorker(fullJson);
+                if (assembled == null || generation != _socketGeneration) {
+                  continue;
+                }
+                _deliverAssembledTransition(
+                  assembled.json,
+                  messageLength: fullJson.length,
+                  valuesDecoded: assembled.valuesDecoded,
+                );
+              } else {
+                _deliverAssembledTransition(
+                  jsonDecode(fullJson) as JsonMap,
+                  messageLength: fullJson.length,
+                  valuesDecoded: false,
+                );
+              }
+              continue;
+            }
+            _deliverServerMessage(
+              serverMessage,
+              messageLength: data.length,
+              valuesDecoded: decoded.valuesDecoded,
+            );
+          case _PendingAssembledTransition(:final fullJson, :final generation):
+            final assembled = await _decodeInWorker(fullJson);
+            if (assembled == null || generation != _socketGeneration) {
+              continue;
+            }
+            _deliverAssembledTransition(
+              assembled.json,
+              messageLength: fullJson.length,
+              valuesDecoded: assembled.valuesDecoded,
+            );
+        }
+      }
+    } finally {
+      _drainingInbound = false;
+      if (_inboundQueue.isNotEmpty && _socket is! _Terminated) {
+        unawaited(_drainInboundQueue());
+      }
+    }
   }
 
   void _connect() {
@@ -305,6 +526,8 @@ class WebSocketManager {
       );
     }
 
+    _resetInboundPipeline();
+    final generation = _socketGeneration;
     final ws = DomWebSocket(_uri, _webSocketConstructor);
     _logVerbose('constructed WebSocket');
     _setSocketState(_Connecting(ws, _Paused.no));
@@ -371,54 +594,22 @@ class WebSocketManager {
         _logger.log('WebSocket error message: $error');
       }
       ..onmessage = (data) {
+        if (generation != _socketGeneration) return;
         _resetServerInactivityTimeout();
-        final messageLength = data.length;
-        var serverMessage = parseServerMessage(jsonDecode(data) as JsonMap);
-        _logVerbose('received ws message with type ${serverMessage.type}');
-
-        // Ping's only purpose is to reset the server inactivity timer.
-        if (serverMessage.type == 'Ping') {
+        if (!_drainingInbound &&
+            _inboundQueue.isEmpty &&
+            data.length < MessageDecodeWorker.isolateThreshold) {
+          _processSyncWireMessage(data, generation);
           return;
         }
-
-        // TransitionChunks never reach the main client logic.
-        if (serverMessage.type == 'TransitionChunk') {
-          final transition = _assembleTransition(
-            TransitionChunk(serverMessage.json),
-          );
-          if (transition == null) {
-            return;
-          }
-          serverMessage = transition;
-          _logVerbose(
-            'assembled full ws message of type ${serverMessage.type}',
-          );
-        }
-
-        if (_transitionChunkBuffer != null) {
-          _transitionChunkBuffer = null;
-          _logger.log(
-            'Received unexpected ${serverMessage.type} while buffering '
-            'TransitionChunks',
-          );
-        }
-
-        if (serverMessage.type == 'Transition') {
-          _reportLargeTransition(
-            messageLength: messageLength,
-            transition: Transition(serverMessage.json),
-          );
-        }
-        final response = _onMessage(ServerMessage(serverMessage.json));
-        if (response.hasSyncedPastLastReconnect) {
-          // Reset backoff to 0 once all outstanding requests are complete.
-          _retries = 0;
-          _markConnectionStateDirty();
+        _inboundQueue.add(_PendingRawMessage(generation, data));
+        if (!_drainingInbound) {
+          unawaited(_drainInboundQueue());
         }
       }
       ..onclose = (code, reason) {
         _logVerbose('begin ws.onclose');
-        _transitionChunkBuffer = null;
+        _resetInboundPipeline();
         // reason is often an empty string
         _lastCloseReason ??= reason.isNotEmpty
             ? reason
@@ -495,15 +686,34 @@ class WebSocketManager {
       // Don't reset any timers if we were trying to terminate.
       return;
     }
-    _reconnectDueToServerInactivityTimeout?.cancel();
-    _reconnectDueToServerInactivityTimeout = Timer(
+    _lastServerActivityMs = _monotonic.elapsedMilliseconds;
+    _reconnectDueToServerInactivityTimeout ??= Timer(
       _serverInactivityThreshold,
-      () => _closeAndReconnect('InactiveServer'),
+      _onServerInactivityTimeout,
     );
   }
 
+  void _onServerInactivityTimeout() {
+    _reconnectDueToServerInactivityTimeout = null;
+    if (_socket is! _Connecting && _socket is! _Ready) {
+      return;
+    }
+    final elapsedMs = _monotonic.elapsedMilliseconds - _lastServerActivityMs;
+    final remainingMs = _serverInactivityThresholdMs - elapsedMs;
+    if (remainingMs > 0) {
+      _reconnectDueToServerInactivityTimeout = Timer(
+        Duration(milliseconds: remainingMs),
+        _onServerInactivityTimeout,
+      );
+      return;
+    }
+    _closeAndReconnect('InactiveServer');
+  }
+
   void _scheduleReconnect(String reason) {
-    // Cancel any existing scheduled reconnect to avoid multiple reconnects
+    // Cancel any existing timers before scheduling a reconnect.
+    _reconnectDueToServerInactivityTimeout?.cancel();
+    _reconnectDueToServerInactivityTimeout = null;
     _scheduledReconnect?.timer.cancel();
     _scheduledReconnect = null;
 
@@ -552,7 +762,7 @@ class WebSocketManager {
   ///
   /// Callers update the state afterwards so the closed socket isn't used.
   Future<void> _close() {
-    _transitionChunkBuffer = null;
+    _resetInboundPipeline();
     switch (_socket) {
       case _Disconnected():
       case _Terminated():
@@ -594,9 +804,11 @@ class WebSocketManager {
   /// Closes the WebSocket and never reconnects; completes once it closed.
   Future<void> terminate() {
     _reconnectDueToServerInactivityTimeout?.cancel();
+    _reconnectDueToServerInactivityTimeout = null;
     _scheduledReconnect?.timer.cancel();
     _scheduledReconnect = null;
     _cleanupNetworkListener();
+    _disposeDecodeWorker();
     final result = _close();
     _setSocketState(const _Terminated());
     return result;
@@ -617,6 +829,7 @@ class WebSocketManager {
         _scheduledReconnect?.timer.cancel();
         _scheduledReconnect = null;
         _cleanupNetworkListener();
+        _disposeDecodeWorker();
         final result = _close();
         _socket = const _Stopped();
         return result;

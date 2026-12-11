@@ -8,10 +8,14 @@ import 'package:re_convex/src/vendor/long.dart';
 typedef JsonMap = Map<String, Object?>;
 
 /// Decodes a u64 sent as 8 little-endian bytes in base64.
-Long u64ToLong(String encoded) => Long.fromBytesLE(Base64.toByteArray(encoded));
+Long u64ToLong(String encoded) {
+  final fast = tryDecodeBase64Int64(encoded);
+  if (fast != null) return Long.fromBits(fast);
+  return Long.fromBytesLE(Base64.toByteArray(encoded));
+}
 
 /// Encodes a u64 as 8 little-endian bytes in base64.
-String longToU64(Long raw) => Base64.fromByteArray(raw.toBytesLE());
+String longToU64(Long raw) => bigIntToBase64(raw.bits);
 
 LogLines _parseLogLines(Object? raw) {
   if (raw is List<Object?> && raw.isNotEmpty) {

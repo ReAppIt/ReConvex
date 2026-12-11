@@ -1,6 +1,5 @@
 // Ported from convex/src/react/use_paginated_query.ts (Apache-2.0); modified for Dart.
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:meta/meta.dart';
@@ -182,7 +181,16 @@ UsePaginatedQueryResult<Item> usePaginatedQuery<A, Item>(
   }
   final argsObject = skip ? const <String, Value>{} : parseArgs(args);
   final queryName = getFunctionName(query);
-  final argsJson = skip ? '' : jsonEncode(convexToJson(argsObject));
+  final stateRef = useRef<_UsePaginatedQueryState?>(null);
+  final prevState = stateRef.value;
+  final argsJson = skip
+      ? ''
+      : (prevState != null &&
+                !prevState.skip &&
+                getFunctionName(prevState.query) == queryName &&
+                convexArgsFreshEqual(prevState.args, argsObject)
+            ? prevState.argsJson
+            : convexToJsonString(argsObject));
   final createInitialState = useMemoized(
     () => () {
       final id = nextPaginationId();
@@ -214,7 +222,6 @@ UsePaginatedQueryResult<Item> usePaginatedQuery<A, Item>(
 
   final context = useContext();
   final rebuild = useState(0);
-  final stateRef = useRef<_UsePaginatedQueryState?>(null);
   final rebuildScheduledRef = useRef(false);
   // Applies now and rebuilds after this build, which can't rebuild itself.
   void setState(
@@ -397,13 +404,13 @@ void optimisticallyUpdateValueInPaginatedQuery<A, Item>(
   A args,
   Item Function(Item currentValue) updateValue,
 ) {
-  final expectedArgs = jsonEncode(convexToJson(parseArgs(args)));
+  final expectedArgs = convexToJsonString(parseArgs(args));
 
   for (final queryResult in localStore.getAllQueries(query)) {
     final value = queryResult.value;
     if (value != null) {
       final innerArgs = _withoutPaginationOpts(queryResult.args);
-      if (jsonEncode(convexToJson(innerArgs)) == expectedArgs) {
+      if (convexToJsonString(innerArgs) == expectedArgs) {
         final result = value.value;
         localStore.setQuery(query, queryResult.args, (
           value: _withPage(result, result.page.map(updateValue).toList()),
@@ -487,12 +494,10 @@ void insertAtPosition<A, Item>({
     if (!_matches(argsToMatch, queryArgs)) {
       continue;
     }
-    final key = jsonEncode(
-      convexToJson({
-        for (final MapEntry(key: k, value: v) in queryArgs.entries)
-          k: k == 'paginationOpts' ? _paginationOpt(query.args, 'id') : v,
-      }),
-    );
+    final key = convexToJsonString({
+      for (final MapEntry(key: k, value: v) in queryArgs.entries)
+        k: k == 'paginationOpts' ? _paginationOpt(query.args, 'id') : v,
+    });
     (queryGroups[key] ??= []).add(query);
   }
   for (final pageQueries in queryGroups.values) {

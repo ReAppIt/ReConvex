@@ -44,16 +44,19 @@ Map<String, Object?> useQueries(RequestForQueries queries) {
         : convex.watchQuery(query, args, journal: journal),
     [convex],
   );
-  return useQueriesHelper(queries, createWatch);
+  return useQueriesHelper(queries, createWatch, reuseWatches: true);
 }
 
 /// [useQueries] with an injected [createWatch], for tests.
 @internal
 Map<String, Object?> useQueriesHelper(
   RequestForQueries queries,
-  CreateWatch createWatch,
-) {
-  final observer = useMemoized(() => QueriesObserver(createWatch));
+  CreateWatch createWatch, {
+  bool reuseWatches = false,
+}) {
+  final observer = useMemoized(
+    () => QueriesObserver(createWatch, reuseWatches: reuseWatches),
+  );
 
   if (!identical(observer.createWatch, createWatch)) {
     observer.setCreateWatch(createWatch);

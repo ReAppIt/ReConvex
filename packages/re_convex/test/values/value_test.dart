@@ -1,9 +1,12 @@
+import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:re_convex/src/browser/sync/protocol.dart';
 import 'package:re_convex/src/values/compare.dart';
 import 'package:re_convex/src/values/value.dart';
+import 'package:re_convex/src/vendor/long.dart';
 
 const int _minInt64 = -0x8000000000000000;
 
@@ -246,6 +249,167 @@ void main() {
       final str = stringifyValueForError(long);
       expect(str, endsWith('a[...truncated]'));
       expect(str.length, 16383);
+    });
+  });
+
+  group('jsonToConvexOwned & convexToJsonString', () {
+    test('jsonToConvexOwned mutates decoded trees in place and matches '
+        'jsonToConvex', () {
+      final wire = jsonEncode({
+        'id': 'doc_1',
+        'count': 42,
+        'ratio': 1.5,
+        'flag': true,
+        'empty': null,
+        'big': {r'$integer': bigIntToBase64(-9007199254740993)},
+        'negZero': {r'$float': 'AAAAAAAAAIA='},
+        'nan': {r'$float': 'AAAAAAAA+H8='},
+        'bytes': {r'$bytes': 'AQID'},
+        'ts': {r'$commitTs': null},
+        'list': [
+          1,
+          2.5,
+          'ok',
+          {r'$integer': bigIntToBase64(7)},
+          {'nestedInt': 9},
+        ],
+      });
+      final reference = jsonToConvex(jsonDecode(wire))! as Map<String, Object?>;
+      final ownedRaw = jsonDecode(wire)! as Map<String, Object?>;
+      final ownedList = ownedRaw['list']! as List<Object?>;
+      final owned = jsonToConvexOwned(ownedRaw)! as Map<String, Object?>;
+
+      expect(identical(owned, ownedRaw), isTrue);
+      expect(identical(owned['list'], ownedList), isTrue);
+      expect(owned['count'], isA<double>());
+      expect(owned['count'], 42.0);
+      expect(owned['big'], -9007199254740993);
+      expect((owned['negZero']! as double).isNegative, isTrue);
+      expect(owned['nan'], isNaN);
+      expect(owned['bytes'], Uint8List.fromList([1, 2, 3]));
+      expect(identical(owned['ts'], commitTsPlaceholder), isTrue);
+      expect(owned['list'], [
+        1.0,
+        2.5,
+        'ok',
+        7,
+        {'nestedInt': 9.0},
+      ]);
+      expect(owned['big'], reference['big']);
+      expect(owned['list'], reference['list']);
+    });
+
+    test('convexToJsonString matches jsonEncode(convexToJson(...))', () {
+      final cases = <Value>[
+        <String, Value>{},
+        {'single': 'value'},
+        {'z': 1.0, 'a': -0.0, 'm': _nan(negative: false)},
+        {
+          'int64': maxInt64,
+          'minInt64': _minInt64,
+          'inf': double.infinity,
+          'negInf': double.negativeInfinity,
+          'bytes': Uint8List.fromList([0, 1, 255]),
+          'buf': Uint8List.fromList([4, 5]).buffer,
+          'commit': commitTsPlaceholder,
+          'escaped': 'line1\n"quote"\\slash\t\u0000café🚀',
+          'key"quote': 'v',
+          r'key\slash': 'w',
+          'nested': [
+            null,
+            true,
+            false,
+            0.0,
+            42.5,
+            {'b': 2.0, 'a': 1.0},
+          ],
+        },
+      ];
+      for (final value in cases) {
+        expect(convexToJsonString(value), jsonEncode(convexToJson(value)));
+      }
+    });
+
+    test('convexToJsonString preserves error messages and paths', () {
+      expect(
+        () => convexToJsonString({
+          'bigint': 123,
+          'bad': [<int>{}],
+        }),
+        _throwsMessage(
+          'is not a supported Convex type (present at path .bad[0] in '
+          'original object {"bigint":"123n","bad":[',
+        ),
+      );
+      expect(
+        () => convexToJsonString({r'$reserved': 1.0}),
+        _throwsMessage("starts with a '\$', which is reserved."),
+      );
+    });
+
+    test('u64ToLong and longToU64 round-trip fast path and URL-safe input', () {
+      for (final bits in [0, 1, 42, maxInt64, _minInt64, -1]) {
+        final raw = Long.fromBits(bits);
+        final encoded = longToU64(raw);
+        expect(u64ToLong(encoded), raw);
+        final urlSafe = encoded.replaceAll('+', '-').replaceAll('/', '_');
+        expect(u64ToLong(urlSafe), raw);
+      }
+      expect(() => u64ToLong('bad'), throwsFormatException);
+    });
+
+    test('convexArgsFreshEqual matches fresh trees and rejects reused '
+        'containers or type mismatches', () {
+      expect(convexArgsFreshEqual(const {}, {}), isTrue);
+      expect(
+        convexArgsFreshEqual(
+          {
+            'a': 'x',
+            'n': 1.5,
+            'i': 7,
+            'nil': null,
+            'nested': {
+              'list': <Object?>[1.0, true, 'ok'],
+            },
+          },
+          {
+            'a': 'x',
+            'n': 1.5,
+            'i': 7,
+            'nil': null,
+            'nested': {
+              'list': <Object?>[1.0, true, 'ok'],
+            },
+          },
+        ),
+        isTrue,
+      );
+      // Reused mutable containers must return false so mutations aren't missed.
+      final reused = <String, Value>{'k': 'v'};
+      expect(convexArgsFreshEqual(reused, reused), isFalse);
+      final sharedList = <Object?>[1.0];
+      expect(
+        convexArgsFreshEqual({'xs': sharedList}, {'xs': sharedList}),
+        isFalse,
+      );
+      // Convex distinguishes int64 vs float64, -0.0 vs 0.0, and null vs absent.
+      expect(convexArgsFreshEqual({'n': 1}, {'n': 1.0}), isFalse);
+      expect(convexArgsFreshEqual({'n': 0.0}, {'n': -0.0}), isFalse);
+      expect(convexArgsFreshEqual({'a': null}, {'b': null}), isFalse);
+      expect(
+        convexArgsFreshEqual(
+          {'n': _nan(negative: false)},
+          {'n': _nan(negative: false)},
+        ),
+        isTrue,
+      );
+      expect(
+        convexArgsFreshEqual(
+          {'n': _nan(negative: false)},
+          {'n': _nan(negative: true)},
+        ),
+        isFalse,
+      );
     });
   });
 }

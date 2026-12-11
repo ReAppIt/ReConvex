@@ -251,6 +251,9 @@ abstract interface class BaseConvexClientInterface {
   /// See [BaseConvexClient.localQueryLogs].
   List<String>? localQueryLogs(String udfPath, [Map<String, Value>? args]);
 
+  /// See [BaseConvexClient.localQueryLogsByToken].
+  List<String>? localQueryLogsByToken(QueryToken queryToken);
+
   /// See [BaseConvexClient.queryJournal].
   QueryJournal queryJournal(String name, [Map<String, Value>? args]);
 
@@ -366,6 +369,7 @@ class BaseConvexClient implements BaseConvexClientInterface {
 
         // Reissue queries and mutations and reauthenticate from scratch.
         _remoteQuerySet = RemoteQuerySet(_state.queryPath, _logger);
+        _needsFullSync = true;
         final (querySetModification, authModification) = _state.restart();
         if (authModification != null) {
           _webSocketManager.sendMessage(authModification);
@@ -387,7 +391,7 @@ class BaseConvexClient implements BaseConvexClientInterface {
           _webSocketManager.sendMessage(message);
         }
       },
-      onMessage: (serverMessage) {
+      onMessage: (serverMessage, {required valuesDecoded}) {
         // Report once, as reconnects would make metrics grow quadratically.
         if (!_firstMessageReceived) {
           _firstMessageReceived = true;
@@ -397,21 +401,32 @@ class BaseConvexClient implements BaseConvexClientInterface {
         switch (serverMessage.type) {
           case 'Transition':
             final transition = wire.Transition(serverMessage.json);
-            _observedTimestamp(transition.endVersion.ts);
+            final endTs = transition.endVersion.ts;
+            _observedTimestamp(endTs);
             _authenticationManager.onTransition(transition);
-            _remoteQuerySet.transition(transition);
-            _state.transition(transition);
-            final completedRequests = _requestManager.removeCompleted(
-              _remoteQuerySet.timestamp(),
+            _remoteQuerySet.transition(
+              transition,
+              ownedJson: true,
+              valuesDecoded: valuesDecoded,
+              endTs: endTs,
             );
-            _notifyOnQueryResultChanges(completedRequests);
+            _state.transition(transition);
+            final completedRequests = _requestManager.removeCompleted(endTs);
+            _notifyOnQueryResultChanges(
+              completedRequests,
+              modifications: transition.modifications,
+            );
           case 'MutationResponse':
             final response = MutationResponse(serverMessage.json);
-            if (response.success) {
-              _observedTimestamp(response.ts);
+            final responseTs = response.success ? response.ts : null;
+            if (responseTs != null) {
+              _observedTimestamp(responseTs);
             }
             final completedMutationInfo = _requestManager.onResponse(
               serverMessage,
+              ownedJson: true,
+              valuesDecoded: valuesDecoded,
+              responseTs: responseTs,
             );
             if (completedMutationInfo != null) {
               _notifyOnQueryResultChanges({
@@ -419,7 +434,11 @@ class BaseConvexClient implements BaseConvexClientInterface {
               });
             }
           case 'ActionResponse':
-            _requestManager.onResponse(serverMessage);
+            _requestManager.onResponse(
+              serverMessage,
+              ownedJson: true,
+              valuesDecoded: valuesDecoded,
+            );
           case 'AuthError':
             _authenticationManager.onAuthError(AuthError(serverMessage.json));
           case 'FatalError':
@@ -456,6 +475,7 @@ class BaseConvexClient implements BaseConvexClientInterface {
   late RemoteQuerySet _remoteQuerySet;
   final OptimisticQueryResults _optimisticQueryResults =
       OptimisticQueryResults();
+  bool _needsFullSync = true;
   int _transitionHandlerCounter = 0;
   int _nextRequestId = 0;
   final Map<int, void Function(Transition transition)> _onTransitionFns = {};
@@ -487,42 +507,76 @@ class BaseConvexClient implements BaseConvexClientInterface {
 
   // Merges server results with optimistic updates; notifies changes.
   void _notifyOnQueryResultChanges(
-    Map<RequestId, FunctionResult> completedRequests,
-  ) {
+    Map<RequestId, FunctionResult> completedRequests, {
+    List<StateModification>? modifications,
+  }) {
     final remoteQueryResults = _remoteQuerySet.remoteQueryResults();
-    final QueryResultsMap queryTokenToValue = {};
-    remoteQueryResults.forEach((queryId, result) {
-      final info = _state.queryInfo(queryId);
-      // We may have unsubscribed before the server learned it; ignore those.
-      if (info != null) {
-        queryTokenToValue[info.token] = Query(
-          result: result,
-          udfPath: info.udfPath,
-          args: info.args,
-        );
-      }
-    });
+    final List<({QueryToken token, QueryModification modification})> queries;
 
-    // Queries changed by new server results or local optimistic updates.
-    final changedQueryTokens = _optimisticQueryResults
-        .ingestQueryResultsFromServer(
-          queryTokenToValue,
-          completedRequests.isEmpty
-              ? const <RequestId>{}
-              : completedRequests.keys.toSet(),
-        );
+    if (!_needsFullSync && !_optimisticQueryResults.hasOptimisticUpdates) {
+      if (modifications == null || modifications.isEmpty) {
+        queries = const [];
+      } else {
+        List<({QueryToken token, QueryModification modification})>? changed;
+        for (final modification in modifications) {
+          final queryId = modification.queryId;
+          final info = _state.queryInfo(queryId);
+          // We may have unsubscribed before the server learned it; ignore.
+          if (info == null) continue;
+          final result = remoteQueryResults[queryId];
+          if (result == null) {
+            _optimisticQueryResults.removeServerQuery(info.token);
+          } else if (_optimisticQueryResults.applyServerUpdate(
+            info.token,
+            Query(result: result, udfPath: info.udfPath, args: info.args),
+          )) {
+            (changed ??= []).add((
+              token: info.token,
+              modification: UpdatedQueryModification(result),
+            ));
+          }
+        }
+        queries = changed ?? const [];
+      }
+    } else {
+      final QueryResultsMap queryTokenToValue = {};
+      remoteQueryResults.forEach((queryId, result) {
+        final info = _state.queryInfo(queryId);
+        // We may have unsubscribed before the server learned it; ignore those.
+        if (info != null) {
+          queryTokenToValue[info.token] = Query(
+            result: result,
+            udfPath: info.udfPath,
+            args: info.args,
+          );
+        }
+      });
+
+      // Queries changed by new server results or local optimistic updates.
+      final changedQueryTokens = _optimisticQueryResults
+          .ingestQueryResultsFromServer(
+            queryTokenToValue,
+            completedRequests.isEmpty
+                ? const <RequestId>{}
+                : completedRequests.keys.toSet(),
+          );
+      _needsFullSync = false;
+      queries = changedQueryTokens.isEmpty
+          ? const []
+          : [
+              for (final token in changedQueryTokens)
+                (
+                  token: token,
+                  modification: UpdatedQueryModification(
+                    _optimisticQueryResults.rawQueryResult(token),
+                  ),
+                ),
+            ];
+    }
 
     _handleTransition(
       Transition(
-        queries: [
-          for (final token in changedQueryTokens)
-            (
-              token: token,
-              modification: UpdatedQueryModification(
-                _optimisticQueryResults.rawQueryResult(token),
-              ),
-            ),
-        ],
+        queries: queries,
         reflectedMutations: completedRequests.isEmpty
             ? const []
             : [
@@ -632,6 +686,7 @@ class BaseConvexClient implements BaseConvexClientInterface {
       unsubscribe: () {
         final modification = unsubscribe();
         if (modification != null) {
+          _needsFullSync = true;
           _webSocketManager.sendMessage(modification);
         }
       },
@@ -670,6 +725,12 @@ class BaseConvexClient implements BaseConvexClientInterface {
     final queryToken = serializePathAndArgs(udfPath, argsObject);
     return _optimisticQueryResults.queryLogs(queryToken);
   }
+
+  /// [localQueryLogs] by query token.
+  @internal
+  @override
+  List<String>? localQueryLogsByToken(QueryToken queryToken) =>
+      _optimisticQueryResults.queryLogs(queryToken);
 
   /// The current journal of the query [name], or `null` before its first
   /// result.

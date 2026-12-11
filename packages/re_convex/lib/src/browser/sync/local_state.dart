@@ -7,6 +7,7 @@ import 'package:re_convex/src/values/value.dart';
 final class _LocalQuery {
   _LocalQuery({
     required this.id,
+    required this.token,
     required this.canonicalizedUdfPath,
     required this.args,
     required this.numSubscribers,
@@ -15,6 +16,7 @@ final class _LocalQuery {
   });
 
   final QueryId id;
+  final QueryToken token;
   final String canonicalizedUdfPath;
   final Map<String, Value> args;
   int numSubscribers;
@@ -58,7 +60,7 @@ class LocalSyncState {
   QueryId _nextQueryId = 0;
   QuerySetVersion _querySetVersion = 0;
   final Map<QueryToken, _LocalQuery> _querySet = {};
-  final Map<QueryId, QueryToken> _queryIdToToken = {};
+  final Map<QueryId, _LocalQuery> _queryIdToQuery = {};
   IdentityVersion _identityVersion = 0;
   AuthState? _auth;
   final Set<QueryId> _outstandingQueriesOlderThanRestart = {};
@@ -113,6 +115,7 @@ class LocalSyncState {
     final queryId = _nextQueryId++;
     final query = _LocalQuery(
       id: queryId,
+      token: queryToken,
       canonicalizedUdfPath: canonicalizedUdfPath,
       args: args,
       numSubscribers: 1,
@@ -120,7 +123,7 @@ class LocalSyncState {
       componentPath: componentPath,
     );
     _querySet[queryToken] = query;
-    _queryIdToToken[queryId] = queryToken;
+    _queryIdToQuery[queryId] = query;
 
     final baseVersion = _querySetVersion;
     final newVersion = _querySetVersion + 1;
@@ -159,11 +162,10 @@ class LocalSyncState {
         case 'QueryFailed':
           _outstandingQueriesOlderThanRestart.remove(modification.queryId);
           if (modification.hasJournal) {
-            final queryToken = _queryIdToToken[modification.queryId];
             // We may have unsubscribed before the journal came; ignore it.
-            if (queryToken != null) {
-              _querySet[queryToken]!.journal = (value: modification.journal);
-            }
+            _queryIdToQuery[modification.queryId]?.journal = (
+              value: modification.journal,
+            );
           }
         case 'QueryRemoved':
           _outstandingQueriesOlderThanRestart.remove(modification.queryId);
@@ -226,39 +228,28 @@ class LocalSyncState {
   bool isNewAuth(String value) => _auth?.value != value;
 
   /// The canonical path of the query [queryId], if subscribed.
-  String? queryPath(QueryId queryId) {
-    final pathAndArgs = _queryIdToToken[queryId];
-    if (pathAndArgs != null) {
-      return _querySet[pathAndArgs]!.canonicalizedUdfPath;
-    }
-    return null;
-  }
+  String? queryPath(QueryId queryId) =>
+      _queryIdToQuery[queryId]?.canonicalizedUdfPath;
 
   /// The arguments of the query [queryId], if subscribed.
-  Map<String, Value>? queryArgs(QueryId queryId) {
-    final pathAndArgs = _queryIdToToken[queryId];
-    if (pathAndArgs != null) {
-      return _querySet[pathAndArgs]!.args;
-    }
-    return null;
-  }
+  Map<String, Value>? queryArgs(QueryId queryId) =>
+      _queryIdToQuery[queryId]?.args;
 
   /// The token, canonical path and arguments of [queryId], if subscribed.
   ({QueryToken token, String udfPath, Map<String, Value> args})? queryInfo(
     QueryId queryId,
   ) {
-    final token = _queryIdToToken[queryId];
-    if (token == null) return null;
-    final query = _querySet[token]!;
+    final query = _queryIdToQuery[queryId];
+    if (query == null) return null;
     return (
-      token: token,
+      token: query.token,
       udfPath: query.canonicalizedUdfPath,
       args: query.args,
     );
   }
 
   /// The token of the query [queryId], if subscribed.
-  QueryToken? queryToken(QueryId queryId) => _queryIdToToken[queryId];
+  QueryToken? queryToken(QueryId queryId) => _queryIdToQuery[queryId]?.token;
 
   /// The journal of [queryToken], or `null` when it has none.
   QueryJournal queryJournal(QueryToken queryToken) =>
@@ -338,7 +329,7 @@ class LocalSyncState {
       return null;
     }
     _querySet.remove(queryToken);
-    _queryIdToToken.remove(localQuery.id);
+    _queryIdToQuery.remove(localQuery.id);
     _outstandingQueriesOlderThanRestart.remove(localQuery.id);
     final baseVersion = _querySetVersion;
     final newVersion = _querySetVersion + 1;

@@ -2,11 +2,13 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
+import 'dart:isolate';
 
 import 'package:dio/dio.dart';
 import 'package:meta/meta.dart';
 import 'package:re_convex/src/browser/logging.dart';
 import 'package:re_convex/src/browser/sync/client.dart';
+import 'package:re_convex/src/browser/sync/message_decoder.dart';
 import 'package:re_convex/src/common/index.dart';
 import 'package:re_convex/src/index.dart';
 import 'package:re_convex/src/server/api.dart';
@@ -154,9 +156,10 @@ class ConvexHttpClient {
   Future<String> _getTimestampInner() async {
     final response = await _post('$_address/api/query_ts', null);
     if (!_isOk(response.status)) {
-      throw Exception(response.text);
+      throw Exception(utf8.decode(response.bytes));
     }
-    final json = jsonDecode(response.text) as Map<String, Object?>;
+    final json =
+        _utf8JsonDecoder.convert(response.bytes)! as Map<String, Object?>;
     return json['ts']! as String;
   }
 
@@ -176,15 +179,12 @@ class ConvexHttpClient {
     Map<String, Value> queryArgs, {
     Future<String>? timestampPromise,
   }) async {
-    final args = [convexToJson(queryArgs)];
     final timestamp = timestampPromise == null ? null : await timestampPromise;
-
-    final body = jsonEncode({
-      'path': name,
-      'format': 'convex_encoded_json',
-      'args': args,
-      'ts': ?timestamp,
-    });
+    final body = _encodeHttpBody(
+      path: name,
+      args: queryArgs,
+      timestamp: timestamp,
+    );
     final endpoint = timestamp != null
         ? '$_address/api/query_at_ts'
         : '$_address/api/query';
@@ -197,11 +197,7 @@ class ConvexHttpClient {
     String name,
     Map<String, Value> mutationArgs,
   ) async {
-    final body = jsonEncode({
-      'path': name,
-      'format': 'convex_encoded_json',
-      'args': [convexToJson(mutationArgs)],
-    });
+    final body = _encodeHttpBody(path: name, args: mutationArgs);
     final response = await _post('$_address/api/mutation', body);
     return _handleResponse(response, UdfType.mutation, name);
   }
@@ -253,13 +249,11 @@ class ConvexHttpClient {
   ) async {
     final actionArgs = parseArgs(args);
     final name = getFunctionName(action);
-    final body = jsonEncode({
-      'path': name,
-      'format': 'convex_encoded_json',
-      'args': [convexToJson(actionArgs)],
-    });
+    final body = _encodeHttpBody(path: name, args: actionArgs);
     final response = await _post('$_address/api/action', body);
-    return action.decodeResult(_handleResponse(response, UdfType.action, name));
+    return action.decodeResult(
+      await _handleResponse(response, UdfType.action, name),
+    );
   }
 
   /// Runs any function by reference or name, optionally in a component.
@@ -273,19 +267,23 @@ class ConvexHttpClient {
     final name = anyFunction is String
         ? anyFunction
         : getFunctionName(anyFunction as AnyFunctionReference);
-    final body = jsonEncode({
-      'componentPath': componentPath,
-      'path': name,
-      'format': 'convex_encoded_json',
-      'args': convexToJson(functionArgs),
-    });
+    final body = _encodeHttpBody(
+      path: name,
+      args: functionArgs,
+      wrapArgsInList: false,
+      componentPath: componentPath,
+      includeComponentPath: true,
+    );
     final response = await _post('$_address/api/function', body);
     return _handleResponse(response, UdfType.any, name);
   }
 
   static bool _isOk(int status) => status >= 200 && status < 300;
 
-  Future<({int status, String text})> _post(String url, String? body) async {
+  Future<({int status, List<int> bytes})> _post(
+    String url,
+    String? body,
+  ) async {
     final headers = <String, Object>{
       'Content-Type': 'application/json',
       'Convex-Client': 'npm-$version',
@@ -308,19 +306,22 @@ class ConvexHttpClient {
     );
     return (
       status: response.statusCode ?? 0,
-      text: utf8.decode(response.data ?? const []),
+      bytes: response.data ?? const <int>[],
     );
   }
 
-  Value _handleResponse(
-    ({int status, String text}) response,
+  Future<Value> _handleResponse(
+    ({int status, List<int> bytes}) response,
     UdfType udfType,
     String name,
-  ) {
+  ) async {
     if (!_isOk(response.status) && response.status != statusCodeUdfFailed) {
-      throw Exception(response.text);
+      throw Exception(utf8.decode(response.bytes));
     }
-    final respJSON = jsonDecode(response.text) as Map<String, Object?>;
+    final bytes = response.bytes;
+    final respJSON = bytes.length >= MessageDecodeWorker.isolateThreshold
+        ? await Isolate.run(() => _decodeHttpResponseBytes(bytes))
+        : _decodeHttpResponseBytes(bytes);
     if (_debug) {
       final logLines = respJSON['logLines'];
       if (logLines is List<Object?> && logLines.isNotEmpty) {
@@ -337,14 +338,13 @@ class ConvexHttpClient {
     }
     switch (respJSON['status']) {
       case 'success':
-        return jsonToConvex(respJSON['value']);
+        return respJSON['value'];
       case 'error':
         final errorMessage = respJSON['errorMessage']! as String;
         if (respJSON.containsKey('errorData')) {
-          throw _forwardErrorData(
-            respJSON['errorData'],
-            ConvexError<Value>(errorMessage),
-          );
+          final error = ConvexError<Value>(errorMessage)
+            ..data = respJSON['errorData'];
+          throw error;
         }
         throw Exception(errorMessage);
       default:
@@ -353,10 +353,51 @@ class ConvexHttpClient {
   }
 }
 
-ConvexError<Value> _forwardErrorData(
-  JSONValue errorData,
-  ConvexError<Value> error,
-) {
-  error.data = jsonToConvex(errorData);
-  return error;
+final Converter<List<int>, Object?> _utf8JsonDecoder = utf8.decoder.fuse(
+  json.decoder,
+);
+
+Map<String, Object?> _decodeHttpResponseBytes(List<int> bytes) {
+  final respJSON = _utf8JsonDecoder.convert(bytes)! as Map<String, Object?>;
+  switch (respJSON['status']) {
+    case 'success':
+      respJSON['value'] = jsonToConvexOwned(respJSON['value']);
+    case 'error':
+      if (respJSON.containsKey('errorData')) {
+        respJSON['errorData'] = jsonToConvexOwned(respJSON['errorData']);
+      }
+  }
+  return respJSON;
+}
+
+String _encodeHttpBody({
+  required String path,
+  required Map<String, Value> args,
+  String? timestamp,
+  bool wrapArgsInList = true,
+  String? componentPath,
+  bool includeComponentPath = false,
+}) {
+  final out = StringBuffer('{');
+  if (includeComponentPath) {
+    out.write('"componentPath":');
+    if (componentPath == null) {
+      out.write('null,');
+    } else {
+      writeJsonString(out, componentPath);
+      out.write(',');
+    }
+  }
+  out.write('"path":');
+  writeJsonString(out, path);
+  out.write(',"format":"convex_encoded_json","args":');
+  if (wrapArgsInList) out.write('[');
+  writeConvexJson(out, args);
+  if (wrapArgsInList) out.write(']');
+  if (timestamp != null) {
+    out.write(',"ts":');
+    writeJsonString(out, timestamp);
+  }
+  out.write('}');
+  return out.toString();
 }

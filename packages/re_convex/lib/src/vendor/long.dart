@@ -1,9 +1,15 @@
 // Replaces convex/src/vendor/long.ts (a Long.js subset) with a Dart int.
 import 'dart:typed_data';
 
+import 'package:meta/meta.dart';
+
 /// An unsigned 64-bit integer, kept in the 64 bits of a Dart [int].
 final class Long {
   const Long._(this._bits);
+
+  /// Wraps raw 64-bit two's-complement [bits] as an unsigned 64-bit integer.
+  @internal
+  const Long.fromBits(this._bits);
 
   /// Reads 8 little-endian bytes.
   factory Long.fromBytesLE(List<int> bytes) {
@@ -27,6 +33,10 @@ final class Long {
   static const int _signBit = 1 << 63;
 
   final int _bits;
+
+  /// Raw 64-bit pattern for zero-allocation encoding.
+  @internal
+  int get bits => _bits;
 
   /// The 8 little-endian bytes of this value.
   Uint8List toBytesLE() {

@@ -1,6 +1,4 @@
 // Ported from convex/src/react/queries_observer.ts (Apache-2.0); modified for Dart.
-import 'dart:convert';
-
 import 'package:meta/meta.dart';
 import 'package:re_convex/src/browser/sync/protocol.dart' show QueryJournal;
 import 'package:re_convex/src/flutter/client.dart';
@@ -41,6 +39,7 @@ typedef CreateWatch =
 
 final class _QueryInfo {
   _QueryInfo({
+    required this.request,
     required this.query,
     required this.args,
     required this.argsJson,
@@ -49,6 +48,7 @@ final class _QueryInfo {
     this.paginationOptions,
   });
 
+  QueryRequest request;
   final FunctionReference<QueryType, Object?, Object?> query;
   final Map<String, Value> args;
   final String argsJson;
@@ -78,10 +78,15 @@ Object? _localQueryResult(Object watch) => switch (watch) {
 @internal
 class QueriesObserver {
   /// Creates an observer that subscribes through [createWatch].
-  QueriesObserver(this.createWatch);
+  ///
+  /// When [reuseWatches] is true, [getLocalResults] reads from the active
+  /// watch instead of creating a throwaway watch per read.
+  QueriesObserver(this.createWatch, {bool reuseWatches = false})
+    : _reuseWatches = reuseWatches;
 
   /// Creates the watches.
   CreateWatch createWatch;
+  final bool _reuseWatches;
   final Map<String, _QueryInfo> _queries = {};
   Set<void Function()> _listeners = {};
 
@@ -99,13 +104,14 @@ class QueriesObserver {
         // No existing query => add it.
         _addQuery(
           identifier,
+          request,
           query,
           args,
-          argsJson: jsonEncode(convexToJson(args)),
+          argsJson: convexToJsonString(args),
           paginationOptions: paginationOptions,
         );
       } else {
-        final argsJson = jsonEncode(convexToJson(args));
+        final argsJson = convexToJsonString(args);
         if (getFunctionName(query) != getFunctionName(existingInfo.query) ||
             argsJson != existingInfo.argsJson ||
             paginationOptions != existingInfo.paginationOptions) {
@@ -113,11 +119,14 @@ class QueriesObserver {
           _removeQuery(identifier);
           _addQuery(
             identifier,
+            request,
             query,
             args,
             argsJson: argsJson,
             paginationOptions: paginationOptions,
           );
+        } else {
+          existingInfo.request = request;
         }
       }
     }
@@ -149,12 +158,10 @@ class QueriesObserver {
       // Might throw
       getFunctionName(query);
 
-      // Not watched; only reads the local result.
-      final watch = createWatch(
-        query,
-        args,
-        paginationOptions: paginationOptions,
-      );
+      final existing = _reuseWatches ? _queries[identifier] : null;
+      final watch = existing != null && identical(existing.request, request)
+          ? existing.watch
+          : createWatch(query, args, paginationOptions: paginationOptions);
 
       Object? value;
       try {
@@ -179,6 +186,7 @@ class QueriesObserver {
       _removeQuery(identifier);
       _addQuery(
         identifier,
+        info.request,
         info.query,
         info.args,
         argsJson: info.argsJson,
@@ -198,6 +206,7 @@ class QueriesObserver {
 
   void _addQuery(
     String identifier,
+    QueryRequest request,
     FunctionReference<QueryType, Object?, Object?> query,
     Map<String, Value> args, {
     required String argsJson,
@@ -218,6 +227,7 @@ class QueriesObserver {
     );
     final unsubscribe = _onUpdate(watch, _notifyListeners);
     _queries[identifier] = _QueryInfo(
+      request: request,
       query: query,
       args: args,
       argsJson: argsJson,

@@ -226,4 +226,70 @@ void main() {
       expect(late, isEmpty);
     });
   });
+
+  test(
+    'multi-token transitions keep registration order and expose query logs',
+    () async {
+      await withInMemoryWebSocket((ws) async {
+        final client = _client(ws);
+        expect((await ws.receive())['type'], 'Connect');
+        expect((await ws.receive())['type'], 'ModifyQuerySet');
+
+        final otherQuery =
+            makeFunctionReference<QueryType, Map<String, Object?>, String>(
+              'otherQuery',
+            );
+        final order = <String>[];
+        final u1 = client.onUpdate(
+          apiQueryFunc,
+          noArgs,
+          (v) => order.add('1:$v'),
+        );
+        await ws.receive();
+        final u2 = client.onUpdate(
+          otherQuery,
+          noArgs,
+          (v) => order.add('2:$v'),
+        );
+        await ws.receive();
+        final u3 = client.onUpdate(
+          apiQueryFunc,
+          noArgs,
+          (v) => order.add('3:$v'),
+        );
+
+        ws.send(
+          transition(
+            startVersion: stateVersion(ts: 0),
+            endVersion: stateVersion(querySet: 2, ts: 1),
+            modifications: [
+              {
+                'type': 'QueryUpdated',
+                'queryId': 1,
+                'value': 'b',
+                'logLines': ['[LOG] query-b'],
+                'journal': null,
+              },
+              {
+                'type': 'QueryUpdated',
+                'queryId': 0,
+                'value': 'a',
+                'logLines': ['[LOG] query-a'],
+                'journal': null,
+              },
+            ],
+          ).json,
+        );
+        await waitFor(() => order.length == 3);
+        expect(order, ['1:a', '2:b', '3:a']);
+        expect(u1.getQueryLogs(), ['[LOG] query-a']);
+        expect(u2.getQueryLogs(), ['[LOG] query-b']);
+
+        u1();
+        u2();
+        u3();
+        await client.close();
+      });
+    },
+  );
 }

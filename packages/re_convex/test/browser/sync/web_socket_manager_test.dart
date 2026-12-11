@@ -36,7 +36,7 @@ _Started _start(
     onOpen: (meta) =>
         events.add('open:${meta.connectionCount}:${meta.lastCloseReason}'),
     onResume: () => events.add('resume'),
-    onMessage: (message) {
+    onMessage: (message, {required valuesDecoded}) {
       events.add('message:${message.type}');
       return (hasSyncedPastLastReconnect: synced);
     },

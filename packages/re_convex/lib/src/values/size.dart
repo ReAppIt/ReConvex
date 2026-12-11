@@ -29,20 +29,28 @@ int getConvexSize(Value value) {
     }
     return size;
   }
-  if (isSimpleObject(value)) {
+  if (value is Map<String, Object?>) {
     var size = 2; // marker + terminator
-    parseArgs(value).forEach((key, val) {
+    for (final MapEntry(:key, value: val) in value.entries) {
       // field name length + null terminator + value size
       size += _getUtf8ByteLength(key) + 1 + getConvexSize(val);
-    });
+    }
+    return size;
+  }
+  if (isSimpleObject(value)) {
+    var size = 2; // marker + terminator
+    for (final MapEntry(:key, value: val) in parseArgs(value).entries) {
+      size += _getUtf8ByteLength(key) + 1 + getConvexSize(val);
+    }
     return size;
   }
   throw ArgumentError('Unsupported value type: ${Error.safeToString(value)}');
 }
 
 int _getUtf8ByteLength(String str) {
+  final len = str.length;
   var bytes = 0;
-  for (var i = 0; i < str.length; i++) {
+  for (var i = 0; i < len; i++) {
     final code = str.codeUnitAt(i);
     if (code < 0x80) {
       bytes += 1;
@@ -50,7 +58,7 @@ int _getUtf8ByteLength(String str) {
       bytes += 2;
     } else if (code >= 0xd800 &&
         code <= 0xdbff &&
-        i + 1 < str.length &&
+        i + 1 < len &&
         str.codeUnitAt(i + 1) >= 0xdc00 &&
         str.codeUnitAt(i + 1) <= 0xdfff) {
       // A surrogate pair encodes as a 4-byte code point.

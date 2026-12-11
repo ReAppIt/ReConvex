@@ -16,6 +16,7 @@ const Object undefinedValue = _Undefined();
 
 /// Compares two Convex values in the order Convex indexes sort them.
 int compareValues(Value k1, Value k2) {
+  if (identical(k1, k2)) return 0;
   final r1 = _typeRank(k1);
   final r2 = _typeRank(k2);
   if (r1 != r2) {
@@ -57,8 +58,16 @@ int compareValues(Value k1, Value k2) {
       }
       return a.length < b.length ? -1 : (a.length > b.length ? 1 : 0);
     default:
-      final o1 = parseArgs(k1);
-      final o2 = parseArgs(k2);
+      final o1 = k1 is Map<String, Object?> ? k1 : parseArgs(k1);
+      final o2 = k2 is Map<String, Object?> ? k2 : parseArgs(k2);
+      if (o1.isEmpty && o2.isEmpty) return 0;
+      if (o1.length == 1 && o2.length == 1) {
+        final key1 = o1.keys.first;
+        final key2 = o2.keys.first;
+        final keyCmp = compareUTF8(key1, key2);
+        if (keyCmp != 0) return keyCmp < 0 ? -1 : 1;
+        return compareValues(o1[key1], o2[key2]);
+      }
       final keys1 = o1.keys.toList();
       if (keys1.length > 1) keys1.sort();
       final keys2 = o2.keys.toList();

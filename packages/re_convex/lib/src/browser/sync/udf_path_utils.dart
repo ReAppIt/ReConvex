@@ -28,13 +28,19 @@ extension type const QueryToken(String value) implements String {}
 extension type const PaginatedQueryToken(String value) implements QueryToken {}
 
 /// The [QueryToken] of [udfPath] called with [args].
-QueryToken serializePathAndArgs(String udfPath, Map<String, Value> args) =>
-    QueryToken(
-      jsonEncode({
-        'udfPath': canonicalizeUdfPath(udfPath),
-        'args': convexToJson(args),
-      }),
-    );
+QueryToken serializePathAndArgs(String udfPath, Map<String, Value> args) {
+  final canonical = canonicalizeUdfPath(udfPath);
+  final out = StringBuffer('{"udfPath":');
+  writeJsonString(out, canonical);
+  if (args.isEmpty) {
+    out.write(',"args":{}}');
+    return QueryToken(out.toString());
+  }
+  out.write(',"args":');
+  writeConvexJson(out, args);
+  out.write('}');
+  return QueryToken(out.toString());
+}
 
 /// The token of a paginated query; [args] exclude `paginationOpts`.
 PaginatedQueryToken serializePaginatedPathAndArgs(
@@ -42,17 +48,19 @@ PaginatedQueryToken serializePaginatedPathAndArgs(
   Map<String, Value> args, {
   required int initialNumItems,
   required int id,
-}) => PaginatedQueryToken(
-  jsonEncode({
-    'type': 'paginated',
-    'udfPath': canonicalizeUdfPath(udfPath),
-    'args': convexToJson(args),
-    'options': convexToJson({
-      'initialNumItems': initialNumItems.toDouble(),
-      'id': id.toDouble(),
-    }),
-  }),
-);
+}) {
+  final out = StringBuffer('{"type":"paginated","udfPath":');
+  writeJsonString(out, canonicalizeUdfPath(udfPath));
+  out.write(',"args":');
+  writeConvexJson(out, args);
+  out
+    ..write(',"options":{"id":')
+    ..write(id.toDouble())
+    ..write(',"initialNumItems":')
+    ..write(initialNumItems.toDouble())
+    ..write('}}');
+  return PaginatedQueryToken(out.toString());
+}
 
 /// Whether [token] came from [serializePaginatedPathAndArgs].
 bool serializedQueryTokenIsPaginated(QueryToken token) {

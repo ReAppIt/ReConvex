@@ -37,6 +37,7 @@ final class _LocalPaginatedQuery {
   final Map<_QueryPageKey, (_QueryPageKey, _QueryPageKey)> ongoingSplits = {};
   // Gives separate uses of the query separate identities.
   final int id;
+  PaginatedQueryResult<Value>? cachedResult;
 }
 
 /// How a paginated query changed within an [ExtendedTransition].
@@ -91,6 +92,7 @@ class PaginatedQueryClient {
   final BaseConvexClientInterface _client;
   final void Function(ExtendedTransition transition) _onTransition;
   final Map<PaginatedQueryToken, _LocalPaginatedQuery> _paginatedQuerySet = {};
+  final Map<QueryToken, Set<PaginatedQueryToken>> _pageTokenToPaginated = {};
   // A real transition timestamp, for synthetic transitions.
   TS _lastTransitionTs = Long.fromNumber(0);
 
@@ -163,10 +165,14 @@ class PaginatedQueryClient {
     if (paginatedQuery == null) {
       return null;
     }
+    final cached = paginatedQuery.cachedResult;
+    if (cached != null) {
+      return cached;
+    }
 
-    final activePages = _activePageQueryTokens(paginatedQuery);
-    if (activePages.isEmpty) {
-      return PaginatedQueryResult(
+    final pageKeys = paginatedQuery.pageKeys;
+    if (pageKeys.isEmpty) {
+      return paginatedQuery.cachedResult = PaginatedQueryResult(
         results: const [],
         status: PaginationStatus.loadingFirstPage,
         loadMore: (numItems) => _loadMoreOfPaginatedQuery(token, numItems),
@@ -174,12 +180,14 @@ class PaginatedQueryClient {
     }
 
     final allResults = <Value>[];
+    final pageKeyToQuery = paginatedQuery.pageKeyToQuery;
 
     // Some page is loading (this isn't supposed to happen to any page but the last)
     var hasUndefined = false;
     var isDone = false;
 
-    for (final pageToken in activePages) {
+    for (final pageKey in pageKeys) {
+      final pageToken = pageKeyToQuery[pageKey]!.queryToken;
       // Throws, e.g. InvalidCursor, which resets the query with a new id.
       final result = _client.localQueryResultByToken(pageToken);
 
@@ -206,7 +214,7 @@ class PaginatedQueryClient {
       status = PaginationStatus.canLoadMore;
     }
 
-    return PaginatedQueryResult(
+    return paginatedQuery.cachedResult = PaginatedQueryResult(
       results: allResults,
       status: status,
       loadMore: (numItems) => _loadMoreOfPaginatedQuery(token, numItems),
@@ -221,11 +229,12 @@ class PaginatedQueryClient {
         >[];
 
     if (_paginatedQuerySet.isNotEmpty && transition.queries.isNotEmpty) {
-      final changed = _queriesContainingTokens([
-        for (final query in transition.queries) query.token,
-      ]);
+      final changed = _queriesContainingTransition(transition.queries);
 
       if (changed.isNotEmpty) {
+        for (final token in changed) {
+          _paginatedQuerySet[token]?.cachedResult = null;
+        }
         _processPaginatedQuerySplits(changed, _safeLocalQueryResultByToken);
 
         paginatedQueries = [
@@ -289,26 +298,45 @@ class PaginatedQueryClient {
     return true;
   }
 
-  List<PaginatedQueryToken> _queriesContainingTokens(
-    List<QueryToken> queryTokens,
+  void _indexPage(QueryToken pageToken, PaginatedQueryToken paginatedToken) {
+    (_pageTokenToPaginated[pageToken] ??= {}).add(paginatedToken);
+  }
+
+  void _unindexPage(QueryToken pageToken, _LocalPaginatedQuery paginatedQuery) {
+    for (final sub in paginatedQuery.pageKeyToQuery.values) {
+      if (sub.queryToken == pageToken) return;
+    }
+    final set = _pageTokenToPaginated[pageToken];
+    if (set != null) {
+      set.remove(paginatedQuery.token);
+      if (set.isEmpty) _pageTokenToPaginated.remove(pageToken);
+    }
+  }
+
+  List<PaginatedQueryToken> _queriesContainingTransition(
+    List<({QueryToken token, QueryModification modification})> queries,
   ) {
-    if (_paginatedQuerySet.isEmpty || queryTokens.isEmpty) {
+    if (_pageTokenToPaginated.isEmpty || queries.isEmpty) {
       return const [];
     }
+    if (queries.length == 1) {
+      final matches = _pageTokenToPaginated[queries.first.token];
+      if (matches == null || matches.isEmpty) return const [];
+      return matches.length == 1 ? [matches.first] : matches.toList();
+    }
 
-    final changed = <PaginatedQueryToken>[];
-    final queryTokenSet = queryTokens.toSet();
-
-    _paginatedQuerySet.forEach((paginatedToken, paginatedQuery) {
-      for (final sub in paginatedQuery.pageKeyToQuery.values) {
-        if (queryTokenSet.contains(sub.queryToken)) {
-          changed.add(paginatedToken);
-          break;
+    Set<PaginatedQueryToken>? seen;
+    List<PaginatedQueryToken>? changed;
+    for (final query in queries) {
+      final matches = _pageTokenToPaginated[query.token];
+      if (matches == null) continue;
+      for (final token in matches) {
+        if ((seen ??= {}).add(token)) {
+          (changed ??= []).add(token);
         }
       }
-    });
-
-    return changed;
+    }
+    return changed ?? const [];
   }
 
   void _processPaginatedQuerySplits(
@@ -411,6 +439,7 @@ class PaginatedQueryClient {
       unsubscribe: firstSubscription.unsubscribe,
       cursor: startCursor,
     );
+    _indexPage(firstSubscription.queryToken, paginatedQuery.token);
 
     // Second split page: cursor starts at splitCursor, endCursor is the original continueCursor
     final secondSubscription = _client.subscribe(
@@ -429,6 +458,7 @@ class PaginatedQueryClient {
       unsubscribe: secondSubscription.unsubscribe,
       cursor: splitCursor,
     );
+    _indexPage(secondSubscription.queryToken, paginatedQuery.token);
 
     paginatedQuery.ongoingSplits[pageKey] = (splitKey1, splitKey2);
   }
@@ -455,12 +485,14 @@ class PaginatedQueryClient {
       pageArgs,
     );
 
+    paginatedQuery.cachedResult = null;
     paginatedQuery.pageKeys.add(pageKey);
     paginatedQuery.pageKeyToQuery[pageKey] = (
       queryToken: subscription.queryToken,
       unsubscribe: subscription.unsubscribe,
       cursor: continueCursor,
     );
+    _indexPage(subscription.queryToken, token);
     return subscription;
   }
 
@@ -476,7 +508,10 @@ class PaginatedQueryClient {
     }
 
     // Remove all page subscriptions by calling their unsubscribe callbacks
-    for (final subscription in paginatedQuery.pageKeyToQuery.values.toList()) {
+    final subs = paginatedQuery.pageKeyToQuery.values.toList();
+    paginatedQuery.pageKeyToQuery.clear();
+    for (final subscription in subs) {
+      _unindexPage(subscription.queryToken, paginatedQuery);
       subscription.unsubscribe();
     }
 
@@ -490,22 +525,16 @@ class PaginatedQueryClient {
     _QueryPageKey splitKey2,
   ) {
     final originalQuery = paginatedQuery.pageKeyToQuery.remove(pageKey)!;
+    _unindexPage(originalQuery.queryToken, paginatedQuery);
     final pageIndex = paginatedQuery.pageKeys.indexOf(pageKey);
     paginatedQuery.pageKeys.replaceRange(pageIndex, pageIndex + 1, [
       splitKey1,
       splitKey2,
     ]);
     paginatedQuery.ongoingSplits.remove(pageKey);
+    paginatedQuery.cachedResult = null;
     originalQuery.unsubscribe();
   }
-
-  // The query tokens for all active pages, in result order.
-  List<QueryToken> _activePageQueryTokens(
-    _LocalPaginatedQuery paginatedQuery,
-  ) => [
-    for (final pageKey in paginatedQuery.pageKeys)
-      paginatedQuery.pageKeyToQuery[pageKey]!.queryToken,
-  ];
 
   QueryToken _queryTokenForLastPageOfPaginatedQuery(PaginatedQueryToken token) {
     final paginatedQuery = _mustGetPaginatedQuery(token);
