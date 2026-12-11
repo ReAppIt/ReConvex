@@ -39,3 +39,8 @@ List<Map<String, Object?>> getMarksReport(String sessionId) => [
         'startTime': mark.startTime,
       },
 ];
+
+/// Drops all recorded marks for [sessionId].
+void clearMarks(String sessionId) {
+  _marks.removeWhere((mark) => mark.sessionId == sessionId);
+}

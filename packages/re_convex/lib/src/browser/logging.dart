@@ -1,6 +1,7 @@
 // Ported from convex/src/browser/logging.ts (Apache-2.0); modified for Dart.
 import 'package:clock/clock.dart';
 import 'package:logging/logging.dart';
+import 'package:meta/meta.dart';
 import 'package:re_convex/src/browser/sync/function_result.dart';
 import 'package:re_convex/src/values/errors.dart';
 import 'package:re_convex/src/values/value.dart';
@@ -81,7 +82,16 @@ class DefaultLogger implements ConvexLogger {
     };
   }
 
+  /// Whether verbose logging is enabled and at least one listener receives it.
+  @internal
+  bool get isVerboseEnabled => _verbose && _onLogLineFuncs.isNotEmpty;
+
   void _emit(LogLevel level, String message) {
+    if (_onLogLineFuncs.isEmpty) return;
+    if (_onLogLineFuncs.length == 1) {
+      _onLogLineFuncs.values.first(level, message);
+      return;
+    }
     for (final func in _onLogLineFuncs.values.toList()) {
       func(level, message);
     }
@@ -89,7 +99,7 @@ class DefaultLogger implements ConvexLogger {
 
   @override
   void logVerbose(String message) {
-    if (_verbose) {
+    if (_verbose && _onLogLineFuncs.isNotEmpty) {
       _emit(
         LogLevel.debug,
         '${clock.now().toUtc().toIso8601String()} $message',
@@ -131,6 +141,13 @@ ConvexLogger instantiateDefaultLogger({required bool verbose}) {
 ConvexLogger instantiateNoopLogger({bool verbose = false}) =>
     DefaultLogger(verbose: verbose);
 
+/// Whether [logger] will accept verbose messages.
+@internal
+bool isVerboseLogging(ConvexLogger logger) =>
+    logger is! DefaultLogger || logger.isVerboseEnabled;
+
+final RegExp _logLevelPrefix = RegExp(r'^\[.*?\] ');
+
 /// Logs a line a function printed ([type] `info`) or its error.
 void logForFunction(
   ConvexLogger logger,
@@ -141,7 +158,7 @@ void logForFunction(
 ) {
   final prefix = _prefixForSource(source);
   if (type == LogLevel.info) {
-    final match = RegExp(r'^\[.*?\] ').firstMatch(message);
+    final match = _logLevelPrefix.firstMatch(message);
     if (match == null) {
       logger.error('[CONVEX $prefix($udfPath)] Could not parse console.log');
       return;

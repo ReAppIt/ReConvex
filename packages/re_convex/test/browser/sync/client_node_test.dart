@@ -67,7 +67,7 @@ void main() {
       // The server checks the npm client version in the path.
       expect(
         ws.connectedUris.single.toString(),
-        'ws://127.0.0.1:3210/api/1.46.0/sync',
+        'ws://127.0.0.1:3210/api/1.51.2/sync',
       );
 
       await client.close();

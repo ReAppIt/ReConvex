@@ -34,7 +34,10 @@ extension type PaginationResult<T>.fromValue(Map<String, Value> json) {
        };
 
   /// The page of results.
-  List<T> get page => (json['page']! as List<Object?>).cast<T>();
+  List<T> get page {
+    final raw = json['page']! as List<Object?>;
+    return raw is List<T> ? raw : raw.cast<T>();
+  }
 
   /// Whether this is the last page.
   bool get isDone => json['isDone']! as bool;

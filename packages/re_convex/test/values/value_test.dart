@@ -91,6 +91,23 @@ void main() {
         _throwsMessage('Field names can only contain non-control ASCII'),
       );
     });
+
+    test('names functions and symbols cleanly with their path', () {
+      expect(
+        () => convexToJson({'cb': () {}}),
+        _throwsMessage(
+          'Function "[Function]" is not a supported Convex type '
+          '(present at path .cb in original object {"cb":"[Function]"})',
+        ),
+      );
+      expect(
+        () => convexToJson({'sym': #foo}),
+        _throwsMessage(
+          'Symbol "Symbol(\\"foo\\")" is not a supported Convex type '
+          '(present at path .sym',
+        ),
+      );
+    });
   });
 
   group('jsonToConvex', () {
@@ -186,6 +203,40 @@ void main() {
       for (var i = 0; i + 1 < ordered.length; i++) {
         expect(compareValues(ordered[i], ordered[i + 1]), lessThan(0));
       }
+    });
+
+    test('compares strings in UTF-8 code point order across surrogates', () {
+      // U+E000 sorts before U+1F600 in UTF-8 even though 0xD83D < 0xE000.
+      expect(compareValues('\uE000', '😀'), lessThan(0));
+      expect(compareValues('😀', '\uE000'), greaterThan(0));
+      expect(compareValues('😀', '😀'), 0);
+      expect(compareValues('😀', '😁'), lessThan(0));
+    });
+
+    test('compares bytes, lists, and objects structurally', () {
+      expect(
+        compareValues(Uint8List.fromList([1, 2]), Uint8List.fromList([1, 3])),
+        lessThan(0),
+      );
+      expect(
+        compareValues(Uint8List.fromList([1, 2]), Uint8List.fromList([1, 2])),
+        0,
+      );
+      expect(
+        compareValues(<Object?>[1.0, 'a'], <Object?>[1.0, 'b']),
+        lessThan(0),
+      );
+      expect(
+        compareValues(
+          <String, Object?>{'b': 1.0, 'a': 2.0},
+          <String, Object?>{'a': 2.0, 'b': 1.0},
+        ),
+        0,
+      );
+      expect(
+        compareValues(<String, Object?>{'a': 1.0}, <String, Object?>{'a': 2.0}),
+        lessThan(0),
+      );
     });
   });
 

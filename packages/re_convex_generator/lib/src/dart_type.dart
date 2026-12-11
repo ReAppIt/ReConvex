@@ -121,8 +121,40 @@ final class MapType extends DartType {
     }
     final k = 'k$depth';
     final v = 'v$depth';
+    final keyExpr = key.code == 'String' ? k : '$k as ${key.code}';
     return '<${key.code}, ${value.code}>{for (final MapEntry(key: $k, value: $v) '
-        'in ($raw as Map<String, Object?>).entries) $k as ${key.code}: '
+        'in ($raw as Map<String, Object?>).entries) $keyExpr: '
         '${value.decode(v, depth + 1)}}';
+  }
+}
+
+/// A `PaginationResult` whose page holds [item]s.
+final class PaginationResultType extends DartType {
+  /// Creates the type.
+  const PaginationResultType(this.item);
+
+  /// The page item type.
+  final DartType item;
+
+  @override
+  String get code => 'PaginationResult<${item.code}>';
+
+  @override
+  bool get castable => item.castable;
+
+  @override
+  bool get isNullable => false;
+
+  @override
+  String decode(String raw, [int depth = 0]) {
+    if (item.castable) {
+      return '$raw as $code';
+    }
+    final m = 'm$depth';
+    final e = 'e$depth';
+    return 'switch ($raw as Map<String, Object?>) { '
+        'final $m => $code.fromValue({...$m, '
+        "'page': <${item.code}>[for (final $e in $m['page']! as List<Object?>) "
+        '${item.decode(e, depth + 1)}]}) }';
   }
 }

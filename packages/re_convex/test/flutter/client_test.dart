@@ -214,5 +214,30 @@ void main() {
         expect(async.pendingTimers, isEmpty);
       });
     });
+
+    test('cancels prewarmQuery timers on close', () {
+      fakeAsync((async) {
+        final client = _testConvexReactClient();
+        client.prewarmQuery(
+          QueryOptions(query: anyQuery('myQuery'), args: noArgs),
+          extendSubscriptionFor: const Duration(seconds: 10),
+        );
+        expect(async.pendingTimers, isNotEmpty);
+        unawaited(client.close());
+        async.flushMicrotasks();
+        expect(async.pendingTimers, isEmpty);
+      });
+    });
+
+    test('watch unsubscribe is idempotent', () {
+      final client = testClient();
+      final watch = client.watchQuery(anyQuery('myQuery'), noArgs);
+      final unsub1 = watch.onUpdate(() {});
+      final unsub2 = watch.onUpdate(() {});
+      unsub1();
+      unsub1();
+      unsub2();
+      unsub2();
+    });
   });
 }

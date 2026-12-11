@@ -31,10 +31,10 @@ int getConvexSize(Value value) {
   }
   if (isSimpleObject(value)) {
     var size = 2; // marker + terminator
-    for (final MapEntry(:key, value: val) in parseArgs(value).entries) {
+    parseArgs(value).forEach((key, val) {
       // field name length + null terminator + value size
       size += _getUtf8ByteLength(key) + 1 + getConvexSize(val);
-    }
+    });
     return size;
   }
   throw ArgumentError('Unsupported value type: ${Error.safeToString(value)}');
@@ -48,8 +48,12 @@ int _getUtf8ByteLength(String str) {
       bytes += 1;
     } else if (code < 0x800) {
       bytes += 2;
-    } else if (code >= 0xd800 && code <= 0xdbff) {
-      // A high surrogate starts a 4-byte code point.
+    } else if (code >= 0xd800 &&
+        code <= 0xdbff &&
+        i + 1 < str.length &&
+        str.codeUnitAt(i + 1) >= 0xdc00 &&
+        str.codeUnitAt(i + 1) <= 0xdfff) {
+      // A surrogate pair encodes as a 4-byte code point.
       bytes += 4;
       i++; // Skip the low surrogate
     } else {

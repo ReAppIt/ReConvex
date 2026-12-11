@@ -133,6 +133,73 @@ void main() {
 
     expect(find.text('Authenticated'), findsOneWidget);
 
+    // Sign out during build transitions cleanly to Unauthenticated.
+    await tester.pumpWidget(
+      element((
+        isLoading: false,
+        isAuthenticated: false,
+        getToken: ({required ignoreCache}) async => null,
+      )),
+    );
+    expect(tester.takeException(), isNull);
+    expect(find.text('Unauthenticated'), findsOneWidget);
+
+    // Post-frame effect clears auth on the wire.
+    await tester.pump();
+    final afterSignOut = [
+      for (var m = ws.tryReceive(); m != null; m = ws.tryReceive()) m,
+    ];
+    expect(
+      afterSignOut
+          .where((m) => m['type'] == 'Authenticate')
+          .map((m) => m['tokenType']),
+      ['None'],
+    );
+
+    await tester.pumpWidget(const SizedBox());
+    await convex.close();
+  });
+
+  testWidgets('ConvexProviderWithAuth transitions Loading to Unauthenticated', (
+    tester,
+  ) async {
+    final ws = InMemoryWebSocket();
+    final convex = ConvexReactClient(
+      ws.address,
+      ConvexReactClientOptions(
+        webSocketConstructor: ws.webSocketConstructor,
+        logger: instantiateNoopLogger(),
+      ),
+    );
+
+    Widget element(_ProviderXState value) => _AuthProviderXContext(
+      value: value,
+      child: ConvexProviderWithAuth(
+        client: convex,
+        useAuth: _useAuthFromProviderX,
+        child: const _App(),
+      ),
+    );
+
+    await tester.pumpWidget(
+      element((
+        isLoading: true,
+        isAuthenticated: false,
+        getToken: ({required ignoreCache}) async => null,
+      )),
+    );
+    expect(find.text('Loading...'), findsOneWidget);
+
+    await tester.pumpWidget(
+      element((
+        isLoading: false,
+        isAuthenticated: false,
+        getToken: ({required ignoreCache}) async => null,
+      )),
+    );
+    expect(tester.takeException(), isNull);
+    expect(find.text('Unauthenticated'), findsOneWidget);
+
     await tester.pumpWidget(const SizedBox());
     await convex.close();
   });

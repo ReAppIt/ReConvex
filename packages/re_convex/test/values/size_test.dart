@@ -17,6 +17,8 @@ void main() {
       expect(getConvexSize(1), 9);
       expect(getConvexSize(1.5), 9);
       expect(getConvexSize('😀'), 6);
+      // An unpaired high surrogate is 3 bytes (U+FFFD), not a 4-byte pair.
+      expect(getConvexSize('\uD800a'), 2 + 3 + 1);
       expect(getConvexSize(Uint8List(3)), 5);
       expect(getConvexSize(<Object?>[1.0, null]), 12);
     });

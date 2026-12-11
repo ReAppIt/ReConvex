@@ -158,6 +158,7 @@ class ConvexReactClient implements IConvexReactClient {
   BaseConvexClientInterface? _cachedSync;
   PaginatedQueryClient? _cachedPaginatedQueryClient;
   Map<QueryToken, Set<void Function()>> _listeners = {};
+  final Set<Timer> _prewarmTimers = {};
   // "closed" means this client is done, not just that the underlying WS connection is closed.
   bool _closed = false;
   String? _adminAuth;
@@ -274,7 +275,12 @@ class ConvexReactClient implements IConvexReactClient {
   }) {
     final watch = watchQuery(queryOptions.query, queryOptions.args);
     final unsubscribe = watch.onUpdate(() {});
-    Timer(extendSubscriptionFor, unsubscribe);
+    late final Timer timer;
+    timer = Timer(extendSubscriptionFor, () {
+      _prewarmTimers.remove(timer);
+      unsubscribe();
+    });
+    _prewarmTimers.add(timer);
   }
 
   /// A [PaginatedWatch] on [query] with [args] (without `paginationOpts`).
@@ -363,6 +369,10 @@ class ConvexReactClient implements IConvexReactClient {
   /// Closes the connection; the client can't be used afterwards.
   Future<void> close() async {
     _closed = true;
+    for (final timer in _prewarmTimers) {
+      timer.cancel();
+    }
+    _prewarmTimers.clear();
     // Prevent outstanding batched updates from invoking listeners.
     _listeners = {};
     _cachedPaginatedQueryClient = null;
@@ -374,6 +384,7 @@ class ConvexReactClient implements IConvexReactClient {
   }
 
   void _handleTransition(ExtendedTransition transition) {
+    if (_listeners.isEmpty) return;
     _transition([
       for (final query in transition.queries) query.token,
       for (final query in transition.paginatedQueries) query.token,
@@ -383,7 +394,10 @@ class ConvexReactClient implements IConvexReactClient {
   void _transition(List<QueryToken> updatedQueries) {
     for (final queryToken in updatedQueries) {
       final callbacks = _listeners[queryToken];
-      if (callbacks != null) {
+      if (callbacks == null || callbacks.isEmpty) continue;
+      if (callbacks.length == 1) {
+        callbacks.first();
+      } else {
         for (final callback in callbacks.toList()) {
           callback();
         }
@@ -397,14 +411,18 @@ class ConvexReactClient implements IConvexReactClient {
     void Function() unsubscribe,
   ) {
     (_listeners[queryToken] ??= {}).add(callback);
+    var unsubscribed = false;
     return () {
-      if (_closed) {
+      if (unsubscribed || _closed) {
         return;
       }
-      final currentListeners = _listeners[queryToken]!;
-      currentListeners.remove(callback);
-      if (currentListeners.isEmpty) {
-        _listeners.remove(queryToken);
+      unsubscribed = true;
+      final currentListeners = _listeners[queryToken];
+      if (currentListeners != null) {
+        currentListeners.remove(callback);
+        if (currentListeners.isEmpty) {
+          _listeners.remove(queryToken);
+        }
       }
       unsubscribe();
     };
@@ -426,8 +444,11 @@ final class _Watch<A, R> implements Watch<R> {
   final Map<String, Value> _args;
   final QueryJournal _journal;
   final String? _componentPath;
+  QueryToken? _queryToken;
 
   String get _name => getFunctionName(_query);
+
+  QueryToken get _token => _queryToken ??= serializePathAndArgs(_name, _args);
 
   @override
   void Function() onUpdate(void Function() callback) {
@@ -437,6 +458,7 @@ final class _Watch<A, R> implements Watch<R> {
       journal: _journal,
       componentPath: _componentPath,
     );
+    _queryToken = queryToken;
     return _client._addListener(queryToken, callback, unsubscribe);
   }
 
@@ -447,7 +469,7 @@ final class _Watch<A, R> implements Watch<R> {
     if (cached == null) {
       return null;
     }
-    final result = cached.localQueryResult(_name, _args);
+    final result = cached.localQueryResultByToken(_token);
     return result == null ? null : (value: _query.decodeResult(result.value));
   }
 
@@ -474,27 +496,38 @@ final class _PaginatedWatch<Item> implements PaginatedWatch<Item> {
   final Map<String, Value> _args;
   final int _initialNumItems;
   final int _id;
+  PaginatedQueryToken? _token;
+
+  PaginatedQueryToken get _paginatedToken =>
+      _token ??= serializePaginatedPathAndArgs(
+        canonicalizeUdfPath(_name),
+        _args,
+        initialNumItems: _initialNumItems,
+        id: _id,
+      );
 
   @override
   void Function() onUpdate(void Function() callback) {
     final (:paginatedQueryToken, :unsubscribe) = _client.paginatedQueryClient
         .subscribe(_name, _args, initialNumItems: _initialNumItems, id: _id);
+    _token = paginatedQueryToken;
     return _client._addListener(paginatedQueryToken, callback, unsubscribe);
   }
 
   @override
   PaginatedQueryResult<Item>? localQueryResult() {
-    final result = _client.paginatedQueryClient.localQueryResult(
-      _name,
-      _args,
-      initialNumItems: _initialNumItems,
-      id: _id,
+    final result = _client.paginatedQueryClient.localQueryResultByToken(
+      _paginatedToken,
     );
     if (result == null) {
       return null;
     }
     return PaginatedQueryResult<Item>(
-      results: result.results.cast<Item>(),
+      results: List<Item>.generate(
+        result.results.length,
+        (i) => result.results[i] as Item,
+        growable: true,
+      ),
       status: result.status,
       loadMore: result.loadMore,
     );
@@ -542,11 +575,12 @@ Map<String, QueryRequest> _useQueryRequest<A, R>(
 }) {
   final argsObject = skip ? const <String, Value>{} : parseArgs(args);
   final queryName = getFunctionName(query);
+  final argsKey = skip ? '' : jsonEncode(convexToJson(argsObject));
   return useMemoized(
     () => skip
         ? const <String, QueryRequest>{}
         : {'query': QueryRequest(query: query, args: argsObject)},
-    [jsonEncode(convexToJson(argsObject)), queryName, skip],
+    [argsKey, queryName, skip],
   );
 }
 

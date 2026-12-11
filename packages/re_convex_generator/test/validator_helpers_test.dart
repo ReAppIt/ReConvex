@@ -52,6 +52,16 @@ void main() {
       expect(code({'type': 'bytes'}), 'Uint8List');
       expect(code({'type': 'any'}), 'Object?');
       expect(code({'type': 'literal', 'value': 'x'}), 'String');
+      expect(code({'type': 'function'}), 'String');
+      expect(
+        code({
+          'type': 'function',
+          'fnType': 'mutation',
+          'args': {'type': 'object', 'value': <String, Object?>{}},
+          'returns': {'type': 'null'},
+        }),
+        'String',
+      );
     });
 
     test('maps unions', () {
@@ -187,6 +197,50 @@ void main() {
         _v(_object({'macros': _macros})),
       ]);
       expect(code(_macros), 'Ctx');
+    });
+
+    test('decodes PaginationResult with non-castable items', () {
+      final page = types.map(
+        _v(
+          _object({
+            'continueCursor': {'type': 'string'},
+            'isDone': {'type': 'boolean'},
+            'page': _array(_array({'type': 'string'})),
+          }),
+        ),
+        'Ctx',
+      );
+      expect(page.code, 'PaginationResult<List<String>>');
+      expect(page.castable, isFalse);
+      expect(
+        page.decode('raw'),
+        contains('PaginationResult<List<String>>.fromValue'),
+      );
+    });
+
+    test('handles non-finite float literals without throwing on key', () {
+      final nanLiteral = _v({
+        'type': 'literal',
+        'value': {r'$float': 'AAAAAAAA+H8='},
+      });
+      expect(nanLiteral.key, 'literal(NaN)');
+    });
+
+    test('deduplicates colliding discriminated union tag getters', () {
+      final union = _union([
+        _object({
+          'kind': {'type': 'literal', 'value': 'foo_bar'},
+        }),
+        _object({
+          'kind': {'type': 'literal', 'value': 'fooBar'},
+        }),
+      ]);
+      expect(code(union), 'Ctx');
+      final decl = types.declarations.firstWhere(
+        (d) => d.startsWith('extension type Ctx.'),
+      );
+      expect(decl, contains('get asFooBar =>'));
+      expect(decl, contains(r'get $asFooBar =>'));
     });
   });
 }

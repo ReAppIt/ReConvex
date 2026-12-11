@@ -39,13 +39,16 @@ final class CommitTsPlaceholder {
 @internal
 const CommitTsPlaceholder commitTsPlaceholder = CommitTsPlaceholder._();
 
+final ByteData _scratchData = ByteData(8);
+final Uint8List _scratchBytes = _scratchData.buffer.asUint8List();
+
 bool _isSpecial(double n) =>
     n.isNaN || n.isInfinite || (n == 0 && n.isNegative);
 
 /// Encodes an int64 as 8 little-endian bytes in base64.
 String bigIntToBase64(int value) {
-  final bytes = ByteData(8)..setInt64(0, value, Endian.little);
-  return Base64.fromByteArray(bytes.buffer.asUint8List());
+  _scratchData.setInt64(0, value, Endian.little);
+  return Base64.fromByteArray(_scratchBytes);
 }
 
 /// Decodes 8 little-endian base64 bytes as an int64.
@@ -67,7 +70,7 @@ void _validateObjectField(String k) {
       'Field name $k exceeds maximum field name length $_maxIdentifierLen.',
     );
   }
-  if (k.startsWith(r'$')) {
+  if (k.isNotEmpty && k.codeUnitAt(0) == 0x24) {
     throw ArgumentError("Field name $k starts with a '\$', which is reserved.");
   }
   for (var i = 0; i < k.length; i += 1) {
@@ -94,61 +97,68 @@ Value jsonToConvex(JSONValue value) {
     return value.toDouble();
   }
   if (value is List<Object?>) {
-    return <Object?>[for (final element in value) jsonToConvex(element)];
+    return List<Object?>.generate(
+      value.length,
+      (i) => jsonToConvex(value[i]),
+      growable: true,
+    );
   }
   if (value is! Map<String, Object?>) {
     throw FormatException('Unexpected type of $value');
   }
   if (value.length == 1) {
-    final MapEntry(:key, value: field) = value.entries.first;
-    switch (key) {
-      case r'$bytes':
-        if (field is! String) {
-          throw FormatException('Malformed \$bytes field on $value');
-        }
-        return Base64.toByteArray(field);
-      case r'$integer':
-        if (field is! String) {
-          throw FormatException('Malformed \$integer field on $value');
-        }
-        return base64ToBigInt(field);
-      case r'$float':
-        if (field is! String) {
-          throw FormatException('Malformed \$float field on $value');
-        }
-        final floatBytes = Base64.toByteArray(field);
-        if (floatBytes.lengthInBytes != 8) {
-          throw FormatException(
-            'Received ${floatBytes.lengthInBytes} bytes, expected 8 for \$float',
+    final key = value.keys.first;
+    if (key.isNotEmpty && key.codeUnitAt(0) == 0x24) {
+      final field = value[key];
+      switch (key) {
+        case r'$bytes':
+          if (field is! String) {
+            throw FormatException('Malformed \$bytes field on $value');
+          }
+          return Base64.toByteArray(field);
+        case r'$integer':
+          if (field is! String) {
+            throw FormatException('Malformed \$integer field on $value');
+          }
+          return base64ToBigInt(field);
+        case r'$float':
+          if (field is! String) {
+            throw FormatException('Malformed \$float field on $value');
+          }
+          final floatBytes = Base64.toByteArray(field);
+          if (floatBytes.lengthInBytes != 8) {
+            throw FormatException(
+              'Received ${floatBytes.lengthInBytes} bytes, expected 8 for \$float',
+            );
+          }
+          final float = ByteData.sublistView(
+            floatBytes,
+          ).getFloat64(0, Endian.little);
+          if (!_isSpecial(float)) {
+            throw FormatException('Float $float should be encoded as a number');
+          }
+          return float;
+        case r'$commitTs':
+          if (field != null) {
+            throw FormatException('Malformed \$commitTs field on $value');
+          }
+          return commitTsPlaceholder;
+        case r'$set':
+          throw const FormatException(
+            'Received a Set which is no longer supported as a Convex type.',
           );
-        }
-        final float = ByteData.sublistView(
-          floatBytes,
-        ).getFloat64(0, Endian.little);
-        if (!_isSpecial(float)) {
-          throw FormatException('Float $float should be encoded as a number');
-        }
-        return float;
-      case r'$commitTs':
-        if (field != null) {
-          throw FormatException('Malformed \$commitTs field on $value');
-        }
-        return commitTsPlaceholder;
-      case r'$set':
-        throw const FormatException(
-          'Received a Set which is no longer supported as a Convex type.',
-        );
-      case r'$map':
-        throw const FormatException(
-          'Received a Map which is no longer supported as a Convex type.',
-        );
+        case r'$map':
+          throw const FormatException(
+            'Received a Map which is no longer supported as a Convex type.',
+          );
+      }
     }
   }
   final out = <String, Value>{};
-  for (final MapEntry(:key, value: field) in value.entries) {
+  value.forEach((key, field) {
     _validateObjectField(key);
     out[key] = jsonToConvex(field);
-  }
+  });
   return out;
 }
 
@@ -159,6 +169,8 @@ Object? _toErrorJson(Object? value) => switch (value) {
   // JSON.stringify can't print bigints; upstream prints them as `123n`.
   int() => '${value}n',
   double() => value.isFinite ? value : null,
+  Function() => '[Function]',
+  Symbol() => value.toString(),
   Uint8List() || ByteBuffer() => <String, Object?>{},
   List<Object?>() => [for (final element in value) _toErrorJson(element)],
   Map<Object?, Object?>() => {
@@ -184,11 +196,29 @@ String stringifyValueForError(Object? value) {
   return str;
 }
 
-JSONValue _convexToJsonInternal(
-  Value value,
-  Value originalValue,
-  String context,
-) {
+final class _UnsupportedTypeException implements Exception {
+  _UnsupportedTypeException(this.typeName, this.value);
+
+  final String typeName;
+  final Object? value;
+  final List<Object> reversedPath = [];
+
+  String formatPath() {
+    if (reversedPath.isEmpty) return '';
+    final buffer = StringBuffer();
+    for (var i = reversedPath.length - 1; i >= 0; i--) {
+      final segment = reversedPath[i];
+      if (segment is int) {
+        buffer.write('[$segment]');
+      } else {
+        buffer.write('.$segment');
+      }
+    }
+    return buffer.toString();
+  }
+}
+
+JSONValue _convexToJsonInternal(Value value) {
   if (value == null || value is bool || value is String) {
     return value;
   }
@@ -197,8 +227,8 @@ JSONValue _convexToJsonInternal(
   }
   if (value is double) {
     if (_isSpecial(value)) {
-      final bytes = ByteData(8)..setFloat64(0, value, Endian.little);
-      return {r'$float': Base64.fromByteArray(bytes.buffer.asUint8List())};
+      _scratchData.setFloat64(0, value, Endian.little);
+      return {r'$float': Base64.fromByteArray(_scratchBytes)};
     }
     return value;
   }
@@ -212,48 +242,48 @@ JSONValue _convexToJsonInternal(
     return {r'$commitTs': null};
   }
   if (value is TypedData) {
-    throw ArgumentError(
-      _errorMessageForUnsupportedType(
-        context,
-        '${Error.safeToString(value)} ',
-        value,
-        originalValue,
-      ),
-    );
+    throw _UnsupportedTypeException('${Error.safeToString(value)} ', value);
   }
   if (value is List<Object?>) {
-    return [
-      for (var i = 0; i < value.length; i++)
-        _convexToJsonInternal(value[i], originalValue, '$context[$i]'),
-    ];
+    return List<JSONValue>.generate(value.length, (i) {
+      try {
+        return _convexToJsonInternal(value[i]);
+      } on _UnsupportedTypeException catch (e) {
+        e.reversedPath.add(i);
+        rethrow;
+      }
+    }, growable: true);
   }
   if (value is Set<Object?>) {
-    throw ArgumentError(
-      _errorMessageForUnsupportedType(
-        context,
-        'Set',
-        value.toList(),
-        originalValue,
-      ),
-    );
+    throw _UnsupportedTypeException('Set', value.toList());
+  }
+  if (value is Function) {
+    throw _UnsupportedTypeException('Function ', value);
+  }
+  if (value is Symbol) {
+    throw _UnsupportedTypeException('Symbol ', value);
   }
   if (!isSimpleObject(value)) {
-    throw ArgumentError(
-      _errorMessageForUnsupportedType(
-        context,
-        value is Map ? 'Map' : '${Error.safeToString(value)} ',
-        value,
-        originalValue,
-      ),
+    throw _UnsupportedTypeException(
+      value is Map ? 'Map' : '${Error.safeToString(value)} ',
+      value,
     );
   }
 
+  final map = parseArgs(value);
+  final keys = map.keys.toList();
+  if (keys.length > 1) {
+    keys.sort();
+  }
   final out = <String, JSONValue>{};
-  final entries = parseArgs(value).entries.toList()
-    ..sort((a, b) => a.key.compareTo(b.key));
-  for (final MapEntry(key: k, value: v) in entries) {
+  for (final k in keys) {
     _validateObjectField(k);
-    out[k] = _convexToJsonInternal(v, originalValue, '$context.$k');
+    try {
+      out[k] = _convexToJsonInternal(map[k]);
+    } on _UnsupportedTypeException catch (e) {
+      e.reversedPath.add(k);
+      rethrow;
+    }
   }
   return out;
 }
@@ -278,4 +308,17 @@ String _errorMessageForUnsupportedType(
 /// recreates it.
 ///
 /// Dart [int]s become int64s; use [double]s for Convex `number`s.
-JSONValue convexToJson(Value value) => _convexToJsonInternal(value, value, '');
+JSONValue convexToJson(Value value) {
+  try {
+    return _convexToJsonInternal(value);
+  } on _UnsupportedTypeException catch (e) {
+    throw ArgumentError(
+      _errorMessageForUnsupportedType(
+        e.formatPath(),
+        e.typeName,
+        e.value,
+        value,
+      ),
+    );
+  }
+}

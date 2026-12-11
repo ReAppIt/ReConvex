@@ -95,12 +95,19 @@ class LocalSyncState {
 
     final existingEntry = _querySet[queryToken];
 
+    var unsubscribed = false;
+    QuerySetModification? unsubscribe() {
+      if (unsubscribed) return null;
+      unsubscribed = true;
+      return _removeSubscriber(queryToken);
+    }
+
     if (existingEntry != null) {
       existingEntry.numSubscribers += 1;
       return (
         queryToken: queryToken,
         modification: null,
-        unsubscribe: () => _removeSubscriber(queryToken),
+        unsubscribe: unsubscribe,
       );
     }
     final queryId = _nextQueryId++;
@@ -140,7 +147,7 @@ class LocalSyncState {
     return (
       queryToken: queryToken,
       modification: modification,
-      unsubscribe: () => _removeSubscriber(queryToken),
+      unsubscribe: unsubscribe,
     );
   }
 
@@ -234,6 +241,20 @@ class LocalSyncState {
       return _querySet[pathAndArgs]!.args;
     }
     return null;
+  }
+
+  /// The token, canonical path and arguments of [queryId], if subscribed.
+  ({QueryToken token, String udfPath, Map<String, Value> args})? queryInfo(
+    QueryId queryId,
+  ) {
+    final token = _queryIdToToken[queryId];
+    if (token == null) return null;
+    final query = _querySet[token]!;
+    return (
+      token: token,
+      udfPath: query.canonicalizedUdfPath,
+      args: query.args,
+    );
   }
 
   /// The token of the query [queryId], if subscribed.

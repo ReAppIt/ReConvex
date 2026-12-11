@@ -3,7 +3,7 @@
 > [!NOTE]
 > **AI-written, human-reviewed.** Every line of this package was written by AI
 > (Claude, by Anthropic) as a port of the official
-> [`convex`](https://github.com/get-convex/convex-js/tree/npm/1.46.0) client
+> [`convex`](https://github.com/get-convex/convex-js/tree/npm/1.51.2) client
 > that React Native apps use (`convex/react`, `convex/browser` and
 > `convex/values`), and the port has been fully reviewed by a human. It is not
 > affiliated with Convex.
@@ -24,7 +24,7 @@ swaps the JavaScript runtime for Dart libraries:
 | `bigint`, `ArrayBuffer` | `int`, `Uint8List` |
 | `npx convex codegen` | [`re_convex_generator`](https://pub.dev/packages/re_convex_generator) |
 
-It speaks the sync protocol of `convex` 1.46.0 and identifies itself as that
+It speaks the sync protocol of `convex` 1.51.2 and identifies itself as that
 client, so any Convex deployment serves it as it serves React Native apps.
 Supported platforms: **iOS and Android**.
 

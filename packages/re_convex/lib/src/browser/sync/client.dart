@@ -468,6 +468,7 @@ class BaseConvexClient implements BaseConvexClientInterface {
   _connectionStateSubscribers = {};
   int _nextConnectionStateSubscriberId = 0;
   ConvexConnectionState? _lastPublishedConnectionState;
+  bool _connectionStateDirty = false;
 
   // Whether work from before the last restart finished, to reset backoff.
   bool _hasSyncedPastLastReconnect() =>
@@ -490,24 +491,25 @@ class BaseConvexClient implements BaseConvexClientInterface {
   ) {
     final remoteQueryResults = _remoteQuerySet.remoteQueryResults();
     final QueryResultsMap queryTokenToValue = {};
-    for (final MapEntry(key: queryId, value: result)
-        in remoteQueryResults.entries) {
-      final queryToken = _state.queryToken(queryId);
+    remoteQueryResults.forEach((queryId, result) {
+      final info = _state.queryInfo(queryId);
       // We may have unsubscribed before the server learned it; ignore those.
-      if (queryToken != null) {
-        queryTokenToValue[queryToken] = Query(
+      if (info != null) {
+        queryTokenToValue[info.token] = Query(
           result: result,
-          udfPath: _state.queryPath(queryId)!,
-          args: _state.queryArgs(queryId)!,
+          udfPath: info.udfPath,
+          args: info.args,
         );
       }
-    }
+    });
 
     // Queries changed by new server results or local optimistic updates.
     final changedQueryTokens = _optimisticQueryResults
         .ingestQueryResultsFromServer(
           queryTokenToValue,
-          completedRequests.keys.toSet(),
+          completedRequests.isEmpty
+              ? const <RequestId>{}
+              : completedRequests.keys.toSet(),
         );
 
     _handleTransition(
@@ -521,17 +523,24 @@ class BaseConvexClient implements BaseConvexClientInterface {
               ),
             ),
         ],
-        reflectedMutations: [
-          for (final MapEntry(key: requestId, value: result)
-              in completedRequests.entries)
-            (requestId: requestId, result: result),
-        ],
+        reflectedMutations: completedRequests.isEmpty
+            ? const []
+            : [
+                for (final MapEntry(key: requestId, value: result)
+                    in completedRequests.entries)
+                  (requestId: requestId, result: result),
+              ],
         timestamp: _remoteQuerySet.timestamp(),
       ),
     );
   }
 
   void _handleTransition(Transition transition) {
+    if (_onTransitionFns.isEmpty) return;
+    if (_onTransitionFns.length == 1) {
+      _onTransitionFns.values.first(transition);
+      return;
+    }
     for (final fn in _onTransitionFns.values.toList()) {
       fn(transition);
     }
@@ -690,10 +699,18 @@ class BaseConvexClient implements BaseConvexClientInterface {
 
   // Publishes the connection state in a microtask if it changed.
   void _markConnectionStateDirty() {
+    if (_connectionStateDirty) return;
+    _connectionStateDirty = true;
     scheduleMicrotask(() {
+      _connectionStateDirty = false;
       final curConnectionState = connectionState();
       if (curConnectionState != _lastPublishedConnectionState) {
         _lastPublishedConnectionState = curConnectionState;
+        if (_connectionStateSubscribers.isEmpty) return;
+        if (_connectionStateSubscribers.length == 1) {
+          _connectionStateSubscribers.values.first(curConnectionState);
+          return;
+        }
         for (final cb in _connectionStateSubscribers.values.toList()) {
           // A throwing callback stops the rest; the client stays consistent.
           cb(curConnectionState);
@@ -866,6 +883,9 @@ class BaseConvexClient implements BaseConvexClientInterface {
   @override
   Future<void> close() {
     _authenticationManager.stop();
+    if (_debug) {
+      clearMarks(sessionId);
+    }
     return _webSocketManager.terminate();
   }
 
@@ -891,6 +911,7 @@ class BaseConvexClient implements BaseConvexClientInterface {
   void _reportMarks() {
     if (_debug) {
       final report = getMarksReport(sessionId);
+      clearMarks(sessionId);
       _webSocketManager.sendMessage(
         Event(eventType: 'ClientConnect', event: report),
       );
@@ -908,8 +929,9 @@ class BaseConvexClient implements BaseConvexClientInterface {
       return;
     }
     final endpoint = '$_address/api/debug_event';
+    final dio = Dio();
     unawaited(
-      Dio()
+      dio
           .post<Object?>(
             endpoint,
             data: jsonEncode({'event': 'LongWebsocketDisconnect'}),
@@ -933,7 +955,8 @@ class BaseConvexClient implements BaseConvexClientInterface {
             onError: (Object error) {
               _logger.warn('Analytics response failed with error: $error');
             },
-          ),
+          )
+          .whenComplete(dio.close),
     );
   }
 }

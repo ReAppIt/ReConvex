@@ -43,6 +43,7 @@ final class _QueryInfo {
   _QueryInfo({
     required this.query,
     required this.args,
+    required this.argsJson,
     required this.watch,
     required this.unsubscribe,
     this.paginationOptions,
@@ -50,6 +51,7 @@ final class _QueryInfo {
 
   final FunctionReference<QueryType, Object?, Object?> query;
   final Map<String, Value> args;
+  final String argsJson;
   final Object watch;
   final void Function() unsubscribe;
   final SubscribeToPaginatedQueryOptions? paginationOptions;
@@ -99,21 +101,24 @@ class QueriesObserver {
           identifier,
           query,
           args,
+          argsJson: jsonEncode(convexToJson(args)),
           paginationOptions: paginationOptions,
         );
-      } else if (getFunctionName(query) !=
-              getFunctionName(existingInfo.query) ||
-          jsonEncode(convexToJson(args)) !=
-              jsonEncode(convexToJson(existingInfo.args)) ||
-          paginationOptions != existingInfo.paginationOptions) {
-        // Existing query that doesn't match => remove the old and add the new.
-        _removeQuery(identifier);
-        _addQuery(
-          identifier,
-          query,
-          args,
-          paginationOptions: paginationOptions,
-        );
+      } else {
+        final argsJson = jsonEncode(convexToJson(args));
+        if (getFunctionName(query) != getFunctionName(existingInfo.query) ||
+            argsJson != existingInfo.argsJson ||
+            paginationOptions != existingInfo.paginationOptions) {
+          // Existing query that doesn't match => remove the old and add the new.
+          _removeQuery(identifier);
+          _addQuery(
+            identifier,
+            query,
+            args,
+            argsJson: argsJson,
+            paginationOptions: paginationOptions,
+          );
+        }
       }
     }
 
@@ -176,6 +181,7 @@ class QueriesObserver {
         identifier,
         info.query,
         info.args,
+        argsJson: info.argsJson,
         journal: journal,
         paginationOptions: info.paginationOptions,
       );
@@ -194,6 +200,7 @@ class QueriesObserver {
     String identifier,
     FunctionReference<QueryType, Object?, Object?> query,
     Map<String, Value> args, {
+    required String argsJson,
     SubscribeToPaginatedQueryOptions? paginationOptions,
     QueryJournal journal,
   }) {
@@ -213,6 +220,7 @@ class QueriesObserver {
     _queries[identifier] = _QueryInfo(
       query: query,
       args: args,
+      argsJson: argsJson,
       watch: watch,
       unsubscribe: unsubscribe,
       paginationOptions: paginationOptions,
@@ -228,6 +236,11 @@ class QueriesObserver {
   }
 
   void _notifyListeners() {
+    if (_listeners.isEmpty) return;
+    if (_listeners.length == 1) {
+      _listeners.first();
+      return;
+    }
     for (final listener in _listeners.toList()) {
       listener();
     }

@@ -2,4 +2,4 @@
 
 /// The `convex` npm version this package ports. Convex servers check it, so it
 /// stays the upstream version rather than this package's.
-const String version = '1.46.0';
+const String version = '1.51.2';

@@ -169,12 +169,14 @@ class ConvexClient {
       );
     }
 
+    var unsubscribed = false;
     return Unsubscribe<R>._(
       () {
-        if (closed) {
+        if (unsubscribed || closed) {
           // all unsubscribes already ran
           return;
         }
+        unsubscribed = true;
         _listeners.remove(queryInfo);
         unsubscribe();
       },
@@ -230,21 +232,20 @@ class ConvexClient {
       );
     }
 
+    var unsubscribed = false;
     return Unsubscribe<PaginatedQueryResult<Item>>._(
       () {
-        if (closed) {
+        if (unsubscribed || closed) {
           // all unsubscribes already ran
           return;
         }
+        unsubscribed = true;
         _listeners.remove(queryInfo);
         unsubscribe();
       },
       () {
-        final result = paginatedClient.localQueryResult(
-          getFunctionName(query),
-          parseArgs(args),
-          initialNumItems: initialNumItems,
-          id: id,
+        final result = paginatedClient.localQueryResultByToken(
+          paginatedQueryToken,
         );
         return result == null ? null : (value: _typed<Item>(result));
       },
@@ -256,7 +257,11 @@ class ConvexClient {
   static PaginatedQueryResult<Item> _typed<Item>(
     PaginatedQueryResult<Value> result,
   ) => PaginatedQueryResult<Item>(
-    results: result.results.cast<Item>(),
+    results: List<Item>.generate(
+      result.results.length,
+      (i) => result.results[i] as Item,
+      growable: true,
+    ),
     status: result.status,
     loadMore: result.loadMore,
   );
@@ -264,7 +269,7 @@ class ConvexClient {
   // Run callbacks that never ran, if their query has a result now.
   void _callNewListenersWithCurrentValues() {
     _callNewListenersWithCurrentValuesTimer = null;
-    _transitionImpl(const [], callNewListeners: true);
+    _transitionImpl(const <QueryToken>{}, callNewListeners: true);
   }
 
   bool _queryResultReady(QueryToken queryToken) =>
@@ -276,6 +281,8 @@ class ConvexClient {
   /// Closes the connection and drops every callback.
   Future<void> close() async {
     if (disabled) return;
+    _callNewListenersWithCurrentValuesTimer?.cancel();
+    _callNewListenersWithCurrentValuesTimer = null;
     // prevent pending updates
     _listeners.clear();
     _closed = true;
@@ -309,31 +316,35 @@ class ConvexClient {
     client.setAdminAuth(token, identity);
   }
 
-  void _transition(ExtendedTransition transition) => _transitionImpl([
+  void _transition(ExtendedTransition transition) => _transitionImpl({
     for (final query in transition.queries) query.token,
     for (final query in transition.paginatedQueries) query.token,
-  ]);
+  });
 
   void _transitionImpl(
-    List<QueryToken> updatedQueries, {
+    Set<QueryToken> updatedQueries, {
     bool callNewListeners = false,
   }) {
     // Deduping subscriptions happens in the BaseConvexClient, so not much to do here.
+    if (_listeners.isEmpty) return;
 
     // Call all callbacks in the order they were registered
     for (final queryInfo in _listeners.toList()) {
       final queryToken = queryInfo.queryToken;
       final isPaginatedQuery = serializedQueryTokenIsPaginated(queryToken);
 
-      final hasResultReady = isPaginatedQuery
-          ? _paginatedClient?.localQueryResultByToken(
-                  PaginatedQueryToken(queryToken),
-                ) !=
-                null
-          : client.hasLocalQueryResultByToken(queryToken);
+      final shouldRun =
+          updatedQueries.contains(queryToken) ||
+          (callNewListeners &&
+              !queryInfo.hasEverRun &&
+              (isPaginatedQuery
+                  ? _paginatedClient?.localQueryResultByToken(
+                          PaginatedQueryToken(queryToken),
+                        ) !=
+                        null
+                  : client.hasLocalQueryResultByToken(queryToken)));
 
-      if (updatedQueries.contains(queryToken) ||
-          (callNewListeners && !queryInfo.hasEverRun && hasResultReady)) {
+      if (shouldRun) {
         queryInfo.hasEverRun = true;
         Object? newValue;
         try {

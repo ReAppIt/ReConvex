@@ -2,6 +2,8 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+final Expando<String> _keyCache = Expando<String>();
+
 /// A validator as Convex serializes it (`ValidatorJSON` upstream).
 sealed class ValidatorJson {
   const ValidatorJson();
@@ -22,6 +24,11 @@ sealed class ValidatorJson {
       'number' => const NumberValidator(),
       'bigint' => const BigIntValidator(),
       'commitTs' => const CommitTsValidator(),
+      'function' => FunctionValidator(
+        fnType: json['fnType'] as String?,
+        args: json['args'] == null ? null : child(json['args']),
+        returns: json['returns'] == null ? null : child(json['returns']),
+      ),
       'boolean' => const BooleanValidator(),
       'string' => const StringValidator(),
       'bytes' => const BytesValidator(),
@@ -62,10 +69,12 @@ ObjectFieldType _field(
 
 Object? _literalValue(Object? json) {
   if (json is Map<String, Object?> && json.length == 1) {
-    final MapEntry(:key, :value) = json.entries.first;
-    final bytes = ByteData.sublistView(base64.decode(value! as String));
-    if (key == r'$integer') return bytes.getInt64(0, Endian.little);
-    if (key == r'$float') return bytes.getFloat64(0, Endian.little);
+    final key = json.keys.first;
+    if (key == r'$integer' || key == r'$float') {
+      final bytes = ByteData.sublistView(base64.decode(json[key]! as String));
+      if (key == r'$integer') return bytes.getInt64(0, Endian.little);
+      return bytes.getFloat64(0, Endian.little);
+    }
   }
   return json is num ? json.toDouble() : json;
 }
@@ -104,6 +113,25 @@ final class CommitTsValidator extends ValidatorJson {
 
   @override
   String get key => 'commitTs';
+}
+
+/// `v.function({ fnType, args, returns })`.
+final class FunctionValidator extends ValidatorJson {
+  /// Creates the validator.
+  const FunctionValidator({this.fnType, this.args, this.returns});
+
+  /// The function type (`query`, `mutation`, `action`), if declared.
+  final String? fnType;
+
+  /// The argument validator, if declared.
+  final ValidatorJson? args;
+
+  /// The return validator, if declared.
+  final ValidatorJson? returns;
+
+  @override
+  String get key => _keyCache[this] ??=
+      'function(${fnType ?? ''},${args?.key ?? ''},${returns?.key ?? ''})';
 }
 
 /// `v.boolean()`.
@@ -152,8 +180,15 @@ final class LiteralValidator extends ValidatorJson {
   final Object? value;
 
   @override
-  String get key =>
-      'literal(${value is int ? '${value}n' : jsonEncode(value)})';
+  String get key {
+    final v = value;
+    if (v is int) return 'literal(${v}n)';
+    if (v is double) {
+      if (!v.isFinite) return 'literal($v)';
+      if (v == 0 && v.isNegative) return 'literal(-0.0)';
+    }
+    return 'literal(${jsonEncode(v)})';
+  }
 }
 
 /// `v.id(tableName)`.
@@ -177,7 +212,7 @@ final class ArrayValidator extends ValidatorJson {
   final ValidatorJson value;
 
   @override
-  String get key => 'array(${value.key})';
+  String get key => _keyCache[this] ??= 'array(${value.key})';
 }
 
 /// `v.record(keys, values)`.
@@ -192,7 +227,7 @@ final class RecordValidator extends ValidatorJson {
   final ValidatorJson values;
 
   @override
-  String get key => 'record(${keys.key},${values.key})';
+  String get key => _keyCache[this] ??= 'record(${keys.key},${values.key})';
 }
 
 /// A field of an [ObjectValidator].
@@ -216,7 +251,7 @@ final class ObjectValidator extends ValidatorJson {
   final Map<String, ObjectFieldType> fields;
 
   @override
-  String get key =>
+  String get key => _keyCache[this] ??=
       'object(${[for (final MapEntry(:key, :value) in fields.entries) '${jsonEncode(key)}${value.optional ? '?' : ''}:${value.fieldType.key}'].join(',')})';
 }
 
@@ -229,5 +264,6 @@ final class UnionValidator extends ValidatorJson {
   final List<ValidatorJson> members;
 
   @override
-  String get key => 'union(${[for (final m in members) m.key].join(',')})';
+  String get key => _keyCache[this] ??=
+      'union(${[for (final m in members) m.key].join(',')})';
 }

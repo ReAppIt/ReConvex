@@ -196,4 +196,34 @@ void main() {
     expect(() => client.client, throwsStateError);
     expect(() => client.query(apiQueryFunc, noArgs), throwsStateError);
   });
+
+  test('unsubscribe is idempotent and close cancels pending timers', () async {
+    await withInMemoryWebSocket((ws) async {
+      final client = _client(ws);
+      expect((await ws.receive())['type'], 'Connect');
+      expect((await ws.receive())['type'], 'ModifyQuerySet');
+
+      final values = <String>[];
+      final unsub1 = client.onUpdate(apiQueryFunc, noArgs, values.add);
+      await ws.receive();
+      ws.send(
+        transition(
+          startVersion: stateVersion(ts: 0),
+          endVersion: stateVersion(querySet: 1, ts: 1),
+          modifications: [queryUpdated(0, 'v')],
+        ).json,
+      );
+      await waitFor(() => values.isNotEmpty);
+
+      // Registering a second listener schedules the zero-delay timer.
+      final late = <String>[];
+      final unsub2 = client.onUpdate(apiQueryFunc, noArgs, late.add);
+      unsub1();
+      unsub1();
+      await client.close();
+      unsub2();
+      await Future<void>.delayed(Duration.zero);
+      expect(late, isEmpty);
+    });
+  });
 }

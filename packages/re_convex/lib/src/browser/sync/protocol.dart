@@ -1,6 +1,4 @@
 // Ported from convex/src/browser/sync/protocol.ts (Apache-2.0); modified for Dart.
-import 'dart:typed_data';
-
 import 'package:re_convex/src/server/authentication.dart';
 import 'package:re_convex/src/values/base64.dart';
 import 'package:re_convex/src/values/value.dart';
@@ -13,8 +11,14 @@ typedef JsonMap = Map<String, Object?>;
 Long u64ToLong(String encoded) => Long.fromBytesLE(Base64.toByteArray(encoded));
 
 /// Encodes a u64 as 8 little-endian bytes in base64.
-String longToU64(Long raw) =>
-    Base64.fromByteArray(Uint8List.fromList(raw.toBytesLE()));
+String longToU64(Long raw) => Base64.fromByteArray(raw.toBytesLE());
+
+LogLines _parseLogLines(Object? raw) {
+  if (raw is List<Object?> && raw.isNotEmpty) {
+    return raw is List<String> ? raw : raw.cast<String>();
+  }
+  return const [];
+}
 
 /// Views [encoded] as a server message; throws on an unknown `type`.
 WireServerMessage parseServerMessage(JsonMap encoded) {
@@ -316,8 +320,7 @@ extension type StateModification(JsonMap json) {
   JSONValue get value => json['value'];
 
   /// Log lines of the query run.
-  LogLines get logLines =>
-      (json['logLines'] as List<Object?>? ?? const []).cast<String>();
+  LogLines get logLines => _parseLogLines(json['logLines']);
 
   /// Whether the server sent a journal.
   bool get hasJournal => json.containsKey('journal');
@@ -395,8 +398,7 @@ extension type MutationResponse(JsonMap json) implements ServerMessage {
   TS get ts => u64ToLong(json['ts']! as String);
 
   /// Log lines of the mutation.
-  LogLines get logLines =>
-      (json['logLines'] as List<Object?>? ?? const []).cast<String>();
+  LogLines get logLines => _parseLogLines(json['logLines']);
 
   /// Whether a failure carries `ConvexError` data.
   bool get hasErrorData => json.containsKey('errorData');
@@ -417,8 +419,7 @@ extension type ActionResponse(JsonMap json) implements ServerMessage {
   JSONValue get result => json['result'];
 
   /// Log lines of the action.
-  LogLines get logLines =>
-      (json['logLines'] as List<Object?>? ?? const []).cast<String>();
+  LogLines get logLines => _parseLogLines(json['logLines']);
 
   /// Whether a failure carries `ConvexError` data.
   bool get hasErrorData => json.containsKey('errorData');

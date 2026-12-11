@@ -441,6 +441,39 @@ void main() {
           _ranked('Dave', 40),
         ]);
       });
+
+      test('matches nested argsToMatch by value', () {
+        final localQueryStore = _LocalQueryStoreFake();
+        _setupPages(
+          localQueryStore: localQueryStore,
+          args: {
+            'filter': {
+              'tags': <Object?>['a', 'b'],
+            },
+          },
+          pages: [
+            [_ranked('Alice', 10), _ranked('Charlie', 30)],
+          ],
+          isDone: true,
+        );
+        insertAtPosition(
+          paginatedQuery: _paginatedQuery,
+          localQueryStore: localQueryStore,
+          item: _ranked('Bob', 20),
+          sortOrder: SortOrder.asc,
+          sortKeyFromItem: (item) => item['rank'],
+          argsToMatch: {
+            'filter': {
+              'tags': <Object?>['a', 'b'],
+            },
+          },
+        );
+        expect(_getPaginatedQueryResults(localQueryStore: localQueryStore), [
+          _ranked('Alice', 10),
+          _ranked('Bob', 20),
+          _ranked('Charlie', 30),
+        ]);
+      });
     });
   });
 
